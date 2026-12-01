@@ -287,8 +287,14 @@ impl MountManager {
         let backend = self.factory.build(cfg)?;
         backend.connect().await?;
         // Fail early and with a clear message rather than mounting an empty drive.
+        // A network failure keeps its kind, so whoever retries mounts (the
+        // automount, the watchdog) can tell it from a share that is wrong.
         backend.stat(&RPath::root()).await.map_err(|e| {
-            Error::Backend(format!("cannot read the root of {}: {e}", backend.describe()))
+            if e.is_retryable() {
+                e
+            } else {
+                Error::Backend(format!("cannot read the root of {}: {e}", backend.describe()))
+            }
         })?;
 
         let target = self.target_for(cfg)?;
@@ -443,6 +449,17 @@ impl MountManager {
         for id in ids {
             if let Err(e) = self.mount(&id).await {
                 tracing::warn!(remote = %id, error = %e, "automount failed");
+                // A remote that is slow or away right now - a NAS waking its
+                // disks at login, Wi-Fi not up yet - is not a reason to leave
+                // the drive off until the user notices. Measured on
+                // 2026-12-01: the agent restarted while the QNAP was leaving
+                // session setups unanswered, the automount gave up, and the
+                // drive stayed "failed" although a mount a minute later took
+                // two seconds.
+                if e.is_retryable() {
+                    let again = self.clone();
+                    self.rt.spawn(async move { again.keep_mounting(id, Duration::from_secs(2)).await });
+                }
             }
         }
     }
@@ -552,9 +569,7 @@ impl MountManager {
     /// Brings back a drive whose volume went away while it was mounted.
     ///
     /// The old mount is taken down first (its session, helper and backend),
-    /// then the drive is mounted afresh, and that is retried with backoff for
-    /// as long as it is still wanted: it stops when the user disconnects or
-    /// removes the drive, or when something else mounts it.
+    /// then the drive is mounted afresh - see [`Self::keep_mounting`].
     async fn mount_again(self: Arc<Self>, id: String) {
         tracing::warn!(
             remote = %id,
@@ -563,6 +578,15 @@ impl MountManager {
         if let Err(e) = self.unmount(&id).await {
             tracing::debug!(remote = %id, error = %e, "taking down the lost mount reported an error");
         }
+        self.keep_mounting(id, Duration::ZERO).await;
+    }
+
+    /// Mounts `id`, retrying with backoff for as long as the drive is still
+    /// wanted: it stops once mounted, or when the user disconnects or removes
+    /// the drive, or when something else mounts it. `first_wait` is how long to
+    /// wait before the first attempt.
+    async fn keep_mounting(self: Arc<Self>, id: String, first_wait: Duration) {
+        tokio::time::sleep(first_wait).await;
         let mut delay = Duration::from_secs(2);
         let mut attempt = 0u32;
         loop {
@@ -580,8 +604,15 @@ impl MountManager {
                     tracing::info!(remote = %id, mountpoint = %mountpoint, attempt, "mounted again");
                     return;
                 }
+                // Only a remote that is away for now is worth asking again; a
+                // wrong password or a missing mount layer will not fix itself,
+                // and the drive's state already says why it failed.
+                Err(e) if !e.is_retryable() => {
+                    tracing::warn!(remote = %id, attempt, error = %e, "mounting failed; not retrying");
+                    return;
+                }
                 Err(e) => {
-                    tracing::warn!(remote = %id, attempt, error = %e, "mounting again failed; will retry")
+                    tracing::warn!(remote = %id, attempt, error = %e, "mounting failed; will retry")
                 }
             }
             tokio::time::sleep(delay).await;
@@ -911,6 +942,85 @@ mod tests {
         assert!(matches!(mgr.status()[0].state, MountState::Mounted { .. }), "{:?}", mgr.status()[0].state);
 
         mgr.unmount("m").await.unwrap();
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A remote that is away for now when it is first asked for.
+    struct AwayAtFirst {
+        refusals: AtomicUsize,
+        permanent: bool,
+    }
+    impl BackendFactory for AwayAtFirst {
+        fn build(&self, _cfg: &RemoteConfig) -> Result<Arc<dyn Backend>> {
+            if self.permanent {
+                return Err(Error::AuthFailed("wrong password".into()));
+            }
+            if self.refusals.load(Ordering::SeqCst) > 0 {
+                self.refusals.fetch_sub(1, Ordering::SeqCst);
+                return Err(Error::Offline("not answering yet".into()));
+            }
+            Ok(Arc::new(crate::backends::mem::fixture("m")))
+        }
+    }
+
+    fn automount_config(dir: &std::path::Path) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.remotes.push(RemoteConfig {
+            id: "m".into(),
+            label: String::new(),
+            automount: true,
+            detached: false,
+            readonly: false,
+            provider: None,
+            drive: None,
+            mountpoint: Some(dir.display().to_string()),
+            backend: crate::config::BackendConfig::Mem(crate::config::MemConfig { fixture: true }),
+        });
+        config
+    }
+
+    /// The agent started while the NAS was not answering (2026-12-01, right
+    /// after an update): the automount gave up and the drive stayed "failed"
+    /// although the NAS was back a minute later. It has to keep trying - but
+    /// only for a remote that is away, not one that refused us.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automount_keeps_trying_a_remote_that_is_away_but_not_one_that_refused() {
+        let provider = || -> Arc<dyn MountProvider> {
+            Arc::new(Fragile {
+                alive: Arc::new(AtomicBool::new(true)),
+                mounts: Arc::new(AtomicUsize::new(0)),
+            })
+        };
+        let dir = std::env::temp_dir().join(format!("mydrives-automount-{}", std::process::id()));
+
+        let mgr = MountManager::new(
+            tokio::runtime::Handle::current(),
+            vec![provider()],
+            Arc::new(AwayAtFirst { refusals: AtomicUsize::new(2), permanent: false }),
+            &automount_config(&dir),
+        );
+        mgr.mount_automatics().await;
+        assert!(matches!(mgr.status()[0].state, MountState::Failed { .. }));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !matches!(mgr.status()[0].state, MountState::Mounted { .. }) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(matches!(mgr.status()[0].state, MountState::Mounted { .. }), "{:?}", mgr.status()[0].state);
+        mgr.unmount("m").await.unwrap();
+
+        let refused = MountManager::new(
+            tokio::runtime::Handle::current(),
+            vec![provider()],
+            Arc::new(AwayAtFirst { refusals: AtomicUsize::new(0), permanent: true }),
+            &automount_config(&dir),
+        );
+        refused.mount_automatics().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            matches!(refused.status()[0].state, MountState::Failed { .. }),
+            "a refused drive is left alone: {:?}",
+            refused.status()[0].state
+        );
         let _ = std::fs::remove_dir(&dir);
     }
 }
