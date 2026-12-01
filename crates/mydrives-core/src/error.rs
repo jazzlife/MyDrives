@@ -112,6 +112,10 @@ impl Error {
             0xC000_0043 => Error::SharingViolation(ctx.into()),
             0xC000_006D | 0xC000_006A | 0xC000_0064 | 0xC000_015B => Error::AuthFailed(ctx.into()),
             0xC000_023C | 0xC000_0236 | 0xC000_0205 | 0xC00000B5 => Error::Offline(ctx.into()),
+            // The server dropped our tree or session (NETWORK_NAME_DELETED,
+            // USER_SESSION_DELETED, NETWORK_SESSION_EXPIRED): a reconnect fixes
+            // it, so it is retried rather than reported as a broken file.
+            0xC000_00C9 | 0xC000_0203 | 0xC000_035C => Error::Offline(ctx.into()),
             other => Error::Backend(format!("{ctx} (NTSTATUS 0x{other:08X})")),
         }
     }

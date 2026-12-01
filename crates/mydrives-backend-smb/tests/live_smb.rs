@@ -366,3 +366,32 @@ async fn vfs_over_smb_behaves_like_a_filesystem() {
 
     cleanup(&backend, &dir).await.expect("cleanup");
 }
+
+/// A reconnect (the watchdog after a sleep, a dropped Wi-Fi) must not break the
+/// files an application already has open. Before, every open handle was thrown
+/// away with the old session and the next read came back as "Permission
+/// denied" - an open document that could no longer be read or saved.
+#[tokio::test]
+async fn open_handles_survive_a_reconnect() {
+    let (backend, dir) = live!(reconnect);
+    let path = dir.join("kept-open.txt");
+
+    let writer = backend.create(&path).await.expect("create");
+    backend.write_at(writer, 0, b"before ").await.expect("write");
+    let reader = backend
+        .open(&path, OpenOpts::read_only())
+        .await
+        .expect("open for reading");
+
+    backend.connect().await.expect("reconnect");
+
+    // Both handles carry on, on the new session.
+    backend.write_at(writer, 7, b"after").await.expect("write after reconnect");
+    backend.flush(writer).await.expect("flush after reconnect");
+    let got = backend.read_at(reader, 0, 64).await.expect("read after reconnect");
+    assert_eq!(got, b"before after");
+
+    backend.close(writer).await.expect("close writer");
+    backend.close(reader).await.expect("close reader");
+    cleanup(&backend, &dir).await.expect("cleanup");
+}

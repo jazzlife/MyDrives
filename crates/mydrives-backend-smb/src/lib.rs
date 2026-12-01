@@ -18,11 +18,21 @@
 //!   unchanged" - passing a real zero wipes the timestamp.
 //! * **Directory enumeration** holds a lock on the handle: SMB2 allows only one
 //!   outstanding query per handle, so each `readdir` opens its own handle.
+//! * **A NAS that has spun its disks down** answers late, not never. The server
+//!   takes the request, blocks on the disk, and replies once it has spun up -
+//!   on a QNAP even a new session waits, because its system volume lives on the
+//!   same disks. A fixed 10 s deadline turns that into errors, and the errors
+//!   are worse than the wait: Finder caches a failed lookup as "no such folder"
+//!   and keeps hiding the folder after the server is back. So a slow reply
+//!   raises a separate question - does the host still accept a TCP connection?
+//!   - and only a host that does not is reported offline. See
+//!   [`SmbBackend::patient`].
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -46,7 +56,39 @@ const STATUS_CANNOT_DELETE: u32 = 0xC000_0121;
 /// close on the server, a reconnect, or our own expiry racing an in-flight read).
 const STATUS_FILE_CLOSED: u32 = 0xC000_0128;
 const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+/// Session setup when only listing shares (the add-drive dialog).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A request still unanswered after this is slow enough to ask whether the
+/// server is there at all. A working LAN or WAN link answers well inside it; a
+/// NAS waking its disks does not.
+const SLOW_AFTER: Duration = Duration::from_secs(5);
+/// How long a server that demonstrably still accepts connections gets to
+/// answer. Spinning up a RAID set takes tens of seconds - several disks, often
+/// started one after another to spare the power supply. On 2026-12-01 a QNAP
+/// reached over the internet answered later than the old 10 s deadline the
+/// first time it was used in the morning (the replies did arrive, after the
+/// requests had already been given up on).
+const WAKE_BUDGET: Duration = Duration::from_secs(90);
+/// How often to re-ask, while waiting, whether the server is still reachable,
+/// so a network that drops mid-wait is noticed without sitting out the budget.
+const RECHECK_EVERY: Duration = Duration::from_secs(15);
+/// The client library's own per-reply deadline. Longer than [`WAKE_BUDGET`] so
+/// the decision to give up is ours, made with the reachability answer in hand;
+/// the library default (10 s) is exactly the deadline that failed.
+const LIBRARY_TIMEOUT: Duration = Duration::from_secs(150);
+/// TCP connect deadline for the reachability check. The server's kernel
+/// answers it whatever state the disks are in.
+const REACH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one reachability answer is reused. Finder issues dozens of
+/// requests at once; one TCP connect answers for all of them.
+const REACH_REUSE: Duration = Duration::from_secs(5);
+/// A polite CLOSE or LOGOFF is not worth more than this. The server releases
+/// what it still holds when the session goes, and a dead connection never
+/// answers at all - which used to add 10 s to every reconnect.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How often a request that finds no session may try to set one up itself.
+const LAZY_RECONNECT_EVERY: Duration = Duration::from_secs(3);
 /// Minimum gap between re-opens of the same handle, so reading past the end of a
 /// file that really is that long does not re-open on every request.
 const REOPEN_COOLDOWN: Duration = Duration::from_millis(200);
@@ -93,6 +135,12 @@ struct OpenFile {
     path: RPath,
     opts: OpenOpts,
     file: Mutex<Arc<File>>,
+    /// The session `file` was opened on. A reconnect starts a new session and
+    /// every handle of the old one is worthless - but the application holding
+    /// the file open did nothing wrong, so the handle is re-opened on the new
+    /// session the next time it is used. (Dropping open handles on reconnect
+    /// turned every open document into "Permission denied".)
+    generation: AtomicU64,
     /// File size as of the current handle's open - the value `read_block`
     /// compares against before deciding a read is past the end.
     opened_eof: AtomicU64,
@@ -104,12 +152,36 @@ struct OpenFile {
     last_reopen: Mutex<std::time::Instant>,
 }
 
+/// One connected session, and the number that tells its handles apart from
+/// those of earlier sessions.
+#[derive(Clone)]
+struct Session {
+    generation: u64,
+    client: Arc<Client>,
+}
+
 pub struct SmbBackend {
     id: String,
     target: SmbTarget,
-    client: tokio::sync::RwLock<Option<Arc<Client>>>,
+    session: Mutex<Option<Session>>,
+    generations: AtomicU64,
     open: Mutex<HashMap<u64, Arc<OpenFile>>>,
     next_handle: AtomicU64,
+    /// The last reachability answer and when it was given. Held across the
+    /// check itself, so concurrent slow requests share one TCP connect.
+    reach: tokio::sync::Mutex<Option<(Instant, std::result::Result<(), String>)>>,
+    /// One session setup at a time, whether the watchdog or a request asked.
+    connecting: tokio::sync::Mutex<()>,
+    /// When a request last tried to reconnect by itself. See `live_session`.
+    last_lazy_connect: tokio::sync::Mutex<Option<Instant>>,
+}
+
+/// What every session is configured with: the library's 10 s reply deadline
+/// replaced by ours (see [`LIBRARY_TIMEOUT`]).
+fn client_config() -> ClientConfig {
+    let mut config = ClientConfig::default();
+    config.connection.timeout = Some(LIBRARY_TIMEOUT);
+    config
 }
 
 impl SmbBackend {
@@ -117,9 +189,97 @@ impl SmbBackend {
         SmbBackend {
             id: id.into(),
             target,
-            client: tokio::sync::RwLock::new(None),
+            session: Mutex::new(None),
+            generations: AtomicU64::new(0),
             open: Mutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
+            reach: tokio::sync::Mutex::new(None),
+            connecting: tokio::sync::Mutex::new(()),
+            last_lazy_connect: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Does the server still accept a TCP connection? Its kernel answers that,
+    /// so the answer is "yes" even while the disks are spinning up - exactly
+    /// the distinction a slow reply needs.
+    ///
+    /// The second value says whether this call asked the network (rather than
+    /// reusing a recent answer), so a caller can log once per check instead of
+    /// once per waiting request.
+    async fn reachable(&self) -> (std::result::Result<(), String>, bool) {
+        let mut last = self.reach.lock().await;
+        if let Some((at, answer)) = last.as_ref() {
+            if at.elapsed() < REACH_REUSE {
+                return (answer.clone(), false);
+            }
+        }
+        let connect = tokio::net::TcpStream::connect((self.target.host.as_str(), self.target.port));
+        let answer = match tokio::time::timeout(REACH_TIMEOUT, connect).await {
+            Ok(Ok(_stream)) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("no TCP answer in {} s", REACH_TIMEOUT.as_secs())),
+        };
+        if let Err(why) = &answer {
+            tracing::warn!(server = %self.target.server(), why = %why, "the server does not accept connections");
+        }
+        *last = Some((Instant::now(), answer.clone()));
+        (answer, true)
+    }
+
+    /// Runs one backend operation, waiting out a server that is slow but there.
+    ///
+    /// Most requests finish inside [`SLOW_AFTER`] and this costs them nothing.
+    /// One that does not raises the question a timeout alone cannot answer: is
+    /// the server busy, or gone? A host that no longer accepts TCP connections
+    /// is gone, and the operation fails at once as `Offline` - as quickly as
+    /// the old fixed deadline did. A host that does is waited for, up to
+    /// [`WAKE_BUDGET`], asking again every [`RECHECK_EVERY`] in case the
+    /// network drops meanwhile.
+    ///
+    /// The operation is waited on, never restarted: a NAS answers the request
+    /// it already holds as soon as its disks are up, and resending would only
+    /// queue a second copy behind the first.
+    async fn patient<T>(&self, what: &str, op: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut op = std::pin::pin!(op);
+        if let Ok(done) = tokio::time::timeout(SLOW_AFTER, op.as_mut()).await {
+            return done;
+        }
+        let started = Instant::now();
+        loop {
+            match self.reachable().await {
+                (Err(why), _) => {
+                    return Err(Error::Offline(format!(
+                        "{what}: {} stopped answering ({why})",
+                        self.target.server()
+                    )))
+                }
+                (Ok(()), true) => tracing::info!(
+                    server = %self.target.server(),
+                    what,
+                    waited_s = (SLOW_AFTER + started.elapsed()).as_secs(),
+                    "the server is slow to answer but still accepts connections; waiting \
+                     (a NAS spinning its disks up takes a while)"
+                ),
+                (Ok(()), false) => {}
+            }
+            let waited = SLOW_AFTER + started.elapsed();
+            let left = WAKE_BUDGET.saturating_sub(waited);
+            if left.is_zero() {
+                return Err(Error::Timeout(format!(
+                    "{what}: {} accepts connections but has not answered in {} s",
+                    self.target.server(),
+                    waited.as_secs()
+                )));
+            }
+            if let Ok(done) = tokio::time::timeout(left.min(RECHECK_EVERY), op.as_mut()).await {
+                tracing::debug!(
+                    what,
+                    ms = (SLOW_AFTER + started.elapsed()).as_millis() as u64,
+                    ok = done.is_ok(),
+                    "a slow request finished"
+                );
+                return done;
+            }
         }
     }
 
@@ -128,7 +288,7 @@ impl SmbBackend {
     /// untouched; administrative shares (`IPC$`, `ADMIN$`, `C$`) are filtered out.
     pub async fn list_shares(&self) -> Result<Vec<String>> {
         let server = self.target.server();
-        let client = Client::new(ClientConfig::default());
+        let client = Client::new(client_config());
         let connect = client.ipc_connect(
             &server,
             &self.target.user,
@@ -168,12 +328,37 @@ impl SmbBackend {
             .collect())
     }
 
-    async fn client(&self) -> Result<Arc<Client>> {
-        self.client
-            .read()
-            .await
+    fn session(&self) -> Result<Session> {
+        self.session
+            .lock()
             .clone()
             .ok_or_else(|| Error::Offline(format!("{} is not connected", self.target.url())))
+    }
+
+    /// The current session, setting one up first if there is none.
+    ///
+    /// No session means the watchdog's last reconnect failed, and it only tries
+    /// again on its next round - with its backoff, up to a minute or more after
+    /// the server is back. Measured: 21 s of "Permission denied" on a server
+    /// that was already answering. The first request to notice tries itself,
+    /// at most every [`LAZY_RECONNECT_EVERY`]; while the server is still away
+    /// that costs one refused TCP connect.
+    async fn live_session(&self) -> Result<Session> {
+        if let Ok(session) = self.session() {
+            return Ok(session);
+        }
+        let mut last = self.last_lazy_connect.lock().await;
+        // Someone else may have connected while we waited for the lock.
+        if let Ok(session) = self.session() {
+            return Ok(session);
+        }
+        if last.is_some_and(|at| at.elapsed() < LAZY_RECONNECT_EVERY) {
+            return self.session();
+        }
+        *last = Some(Instant::now());
+        tracing::info!(target_url = %self.target.url(), "no session; reconnecting for a waiting request");
+        self.connect().await?;
+        self.session()
     }
 
     /// Path inside the share, SMB style, no leading separator.
@@ -204,12 +389,24 @@ impl SmbBackend {
     }
 
     async fn open_resource(&self, path: &RPath, args: &FileCreateArgs) -> Result<Resource> {
-        let client = self.client().await?;
+        Ok(self.open_resource_on(path, args).await?.0)
+    }
+
+    /// Opens `path` and says which session the resource belongs to - what a
+    /// handle that has to outlive a reconnect needs to know.
+    async fn open_resource_on(
+        &self,
+        path: &RPath,
+        args: &FileCreateArgs,
+    ) -> Result<(Resource, u64)> {
+        let session = self.live_session().await?;
         let unc = self.unc(path)?;
-        client
+        let resource = session
+            .client
             .create_file(&unc, args)
             .await
-            .map_err(|e| map_smb_err(e, path.as_str()))
+            .map_err(|e| map_smb_err(e, path.as_str()))?;
+        Ok((resource, session.generation))
     }
 
     fn handle(&self, f: BFile) -> Result<Arc<OpenFile>> {
@@ -220,7 +417,7 @@ impl SmbBackend {
             .ok_or_else(|| Error::InvalidArgument(format!("bad SMB handle {}", f.0)))
     }
 
-    async fn register(&self, path: &RPath, file: File, opts: OpenOpts) -> BFile {
+    async fn register(&self, path: &RPath, file: File, generation: u64, opts: OpenOpts) -> BFile {
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         // `get_len` returns the size the handle was opened with - exactly the
         // value `read_block` compares against - and costs no round trip.
@@ -231,6 +428,7 @@ impl SmbBackend {
                 path: path.clone(),
                 opts,
                 file: Mutex::new(Arc::new(file)),
+                generation: AtomicU64::new(generation),
                 opened_eof: AtomicU64::new(eof),
                 reopen: tokio::sync::Mutex::new(()),
                 last_reopen: Mutex::new(
@@ -241,6 +439,23 @@ impl SmbBackend {
         BFile(id)
     }
 
+    /// The handle's file, on the current session.
+    ///
+    /// A handle opened before a reconnect belongs to a connection that is gone;
+    /// it is re-opened here, once, by whichever caller gets to it first.
+    async fn current_file(&self, h: &OpenFile) -> Result<Arc<File>> {
+        let current = self.live_session().await?.generation;
+        if h.generation.load(Ordering::Acquire) == current {
+            return Ok(h.file.lock().clone());
+        }
+        let _reopening = h.reopen.lock().await;
+        if h.generation.load(Ordering::Acquire) == self.live_session().await?.generation {
+            return Ok(h.file.lock().clone());
+        }
+        tracing::debug!(path = %h.path, "re-opening on the new session");
+        self.reopen_handle(h).await
+    }
+
     /// Returns a handle able to serve a read that ends at `needed_end`.
     ///
     /// The decision is made by the *read*, not by write bookkeeping: a flag set
@@ -248,8 +463,9 @@ impl SmbBackend {
     /// failure mode is silent (zeros). If the read would run past what this
     /// handle believes is the end of the file, re-open and ask again.
     async fn readable_file(&self, h: &OpenFile, needed_end: u64) -> Result<Arc<File>> {
+        let file = self.current_file(h).await?;
         if needed_end <= h.opened_eof.load(Ordering::Acquire) {
-            return Ok(h.file.lock().clone());
+            return Ok(file);
         }
         let _reopening = h.reopen.lock().await;
         // Someone may have refreshed it while we waited.
@@ -273,7 +489,6 @@ impl SmbBackend {
 
     /// Opens a fresh handle for `h` and swaps it in. Callers hold `h.reopen`.
     async fn reopen_handle(&self, h: &OpenFile) -> Result<Arc<File>> {
-
         let mut access = smb::FileAccessMask::new().with_file_read_attributes(true);
         if h.opts.read {
             access = access.with_generic_read(true);
@@ -287,7 +502,7 @@ impl SmbBackend {
             options: smb::CreateOptions::new().with_non_directory_file(true),
             desired_access: access,
         };
-        let resource = self.open_resource(&h.path, &args).await?;
+        let (resource, generation) = self.open_resource_on(&h.path, &args).await?;
         if resource.is_dir() {
             let _ = close_resource(resource, &h.path).await;
             return Err(Error::IsADirectory(h.path.to_string()));
@@ -301,10 +516,14 @@ impl SmbBackend {
             let mut slot = h.file.lock();
             std::mem::replace(&mut *slot, fresh.clone())
         };
+        let previous_generation = h.generation.swap(generation, Ordering::AcqRel);
         // Closing the old handle releases it on the server; a failure here is not
-        // worth failing the read for.
-        if let Err(e) = previous.close().await {
-            tracing::debug!(path = %h.path, error = %e, "closing the superseded handle failed");
+        // worth failing the read for. One from an earlier session has nobody to
+        // close it with - that server-side state went with the session.
+        if previous_generation == generation {
+            if let Ok(Err(e)) = tokio::time::timeout(CLOSE_WAIT, previous.close()).await {
+                tracing::debug!(path = %h.path, error = %e, "closing the superseded handle failed");
+            }
         }
         Ok(fresh)
     }
@@ -451,51 +670,160 @@ impl Backend for SmbBackend {
     }
 
     async fn connect(&self) -> Result<()> {
+        // The watchdog and a waiting request (`live_session`) may both decide
+        // to reconnect; two sessions set up side by side would only replace
+        // each other.
+        let _one_at_a_time = self.connecting.lock().await;
+
         // Drop any previous session first: after a sleep/wake the old TCP
-        // connection is dead and its handles are worthless.
-        if let Some(old) = self.client.write().await.take() {
-            let _ = old.close().await;
-            self.open.lock().clear();
+        // connection is dead. Its open handles are kept; each is re-opened on
+        // the new session when next used (see `current_file`).
+        //
+        // Logging off is done on the side. A dead connection never answers the
+        // LOGOFF, and waiting for it here used to add the library's whole reply
+        // deadline to every reconnect.
+        let old = self.session.lock().take();
+        if let Some(old) = old {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(CLOSE_WAIT, old.client.close()).await;
+            });
         }
 
-        let client = Client::new(ClientConfig::default());
+        // Nothing listening at all is the one case that should fail fast. Asked
+        // separately because a NAS with sleeping disks accepts the connection
+        // at once and then takes its time over the session setup.
+        if let (Err(why), _) = self.reachable().await {
+            return Err(Error::Offline(format!("{}: {why}", self.target.url())));
+        }
+
+        let client = Client::new(client_config());
         let unc = self.unc(&RPath::root())?;
         let user = self.target.user.clone();
         let password = self.target.password.clone();
 
         let connect = client.share_connect(&unc, &user, password);
-        match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(map_smb_err(e, &self.target.url())),
-            Err(_) => {
-                return Err(Error::Timeout(format!(
-                    "connecting to {}",
-                    self.target.url()
-                )))
-            }
+        let established = self
+            .patient("connect", async {
+                connect
+                    .await
+                    .map_err(|e| map_smb_err(e, &self.target.url()))
+            })
+            .await;
+        if let Err(e) = established {
+            let _ = tokio::time::timeout(CLOSE_WAIT, client.close()).await;
+            return Err(e);
         }
-        *self.client.write().await = Some(Arc::new(client));
+        let generation = self.generations.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.session.lock() = Some(Session {
+            generation,
+            client: Arc::new(client),
+        });
         tracing::info!(target_url = %self.target.url(), "SMB session established");
         Ok(())
     }
 
     async fn disconnect(&self) -> Result<()> {
+        // Unmounting is often what a user does *because* the server stopped
+        // answering, so nothing here may wait on it for long.
         let handles: Vec<Arc<OpenFile>> = self.open.lock().drain().map(|(_, v)| v).collect();
-        for h in handles {
+        let closes = handles.into_iter().map(|h| async move {
             let file = h.file.lock().clone();
-            let _ = file.close().await;
-        }
-        if let Some(client) = self.client.write().await.take() {
-            let _ = client.close().await;
+            let _ = tokio::time::timeout(CLOSE_WAIT, file.close()).await;
+        });
+        futures_util::future::join_all(closes).await;
+        let old = self.session.lock().take();
+        if let Some(old) = old {
+            let _ = tokio::time::timeout(CLOSE_WAIT, old.client.close()).await;
         }
         Ok(())
     }
 
     async fn stat(&self, path: &RPath) -> Result<Attr> {
-        self.attr_of(path).await
+        self.patient("stat", self.attr_of(path)).await
     }
 
+    // Everything that talks to the server waits out a slow one the same way;
+    // the work itself is in the `*_now` methods below.
+
     async fn readdir(&self, path: &RPath) -> Result<Vec<DirEntry>> {
+        self.patient("readdir", self.readdir_now(path)).await
+    }
+
+    async fn open(&self, path: &RPath, opts: OpenOpts) -> Result<BFile> {
+        self.patient("open", self.open_now(path, opts)).await
+    }
+
+    async fn create(&self, path: &RPath) -> Result<BFile> {
+        self.patient("create", self.create_now(path)).await
+    }
+
+    async fn read_at(&self, f: BFile, offset: u64, len: u32) -> Result<Vec<u8>> {
+        self.patient("read", self.read_at_now(f, offset, len)).await
+    }
+
+    async fn write_at(&self, f: BFile, offset: u64, data: &[u8]) -> Result<u32> {
+        self.patient("write", self.write_at_now(f, offset, data)).await
+    }
+
+    async fn flush(&self, f: BFile) -> Result<()> {
+        self.patient("flush", self.flush_now(f)).await
+    }
+
+    async fn close(&self, f: BFile) -> Result<()> {
+        let h = match self.open.lock().remove(&f.0) {
+            Some(h) => h,
+            None => return Ok(()),
+        };
+        // A handle from an earlier session has nothing left to close: the
+        // server let go of it when that session ended.
+        let current = self.session.lock().as_ref().map(|s| s.generation);
+        if current != Some(h.generation.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+        let file = h.file.lock().clone();
+        // Bounded, and a timeout is not a failure: every write already has its
+        // own answer, and the CLOSE is on its way to the server. Release paths
+        // (and an unmount) must not hang on a server that stopped answering.
+        match tokio::time::timeout(CLOSE_WAIT, file.close()).await {
+            Ok(r) => r.map_err(|e| map_smb_err(e, h.path.as_str())),
+            Err(_) => {
+                tracing::debug!(path = %h.path, "no answer to CLOSE in time; leaving it to the server");
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_len(&self, path: &RPath, f: Option<BFile>, len: u64) -> Result<()> {
+        self.patient("truncate", self.set_len_now(path, f, len)).await
+    }
+
+    async fn set_attr(&self, path: &RPath, f: Option<BFile>, set: &SetAttr) -> Result<()> {
+        self.patient("setattr", self.set_attr_now(path, f, set)).await
+    }
+
+    async fn mkdir(&self, path: &RPath) -> Result<()> {
+        self.patient("mkdir", self.mkdir_now(path)).await
+    }
+
+    async fn unlink(&self, path: &RPath) -> Result<()> {
+        self.patient("unlink", self.delete(path, false)).await
+    }
+
+    async fn rmdir(&self, path: &RPath) -> Result<()> {
+        self.patient("rmdir", self.delete(path, true)).await
+    }
+
+    async fn rename(&self, from: &RPath, to: &RPath, replace: bool) -> Result<()> {
+        self.patient("rename", self.rename_now(from, to, replace)).await
+    }
+
+    async fn statfs(&self) -> Result<FsStat> {
+        self.patient("statfs", self.statfs_now()).await
+    }
+}
+
+impl SmbBackend {
+    async fn readdir_now(&self, path: &RPath) -> Result<Vec<DirEntry>> {
         let args = FileCreateArgs {
             disposition: smb::CreateDisposition::Open,
             attributes: smb::FileAttributes::new(),
@@ -544,7 +872,7 @@ impl Backend for SmbBackend {
         Ok(out)
     }
 
-    async fn open(&self, path: &RPath, opts: OpenOpts) -> Result<BFile> {
+    async fn open_now(&self, path: &RPath, opts: OpenOpts) -> Result<BFile> {
         let mut access = smb::FileAccessMask::new().with_file_read_attributes(true);
         if opts.read {
             access = access.with_generic_read(true);
@@ -558,15 +886,15 @@ impl Backend for SmbBackend {
             options: smb::CreateOptions::new().with_non_directory_file(true),
             desired_access: access,
         };
-        let resource = self.open_resource(path, &args).await?;
+        let (resource, generation) = self.open_resource_on(path, &args).await?;
         if resource.is_dir() {
             let _ = close_resource(resource, path).await;
             return Err(Error::IsADirectory(path.to_string()));
         }
-        Ok(self.register(path, resource.unwrap_file(), opts).await)
+        Ok(self.register(path, resource.unwrap_file(), generation, opts).await)
     }
 
-    async fn create(&self, path: &RPath) -> Result<BFile> {
+    async fn create_now(&self, path: &RPath) -> Result<BFile> {
         let args = FileCreateArgs {
             disposition: smb::CreateDisposition::Create,
             attributes: smb::FileAttributes::new(),
@@ -577,11 +905,13 @@ impl Backend for SmbBackend {
                 .with_file_read_attributes(true)
                 .with_delete(true),
         };
-        let resource = self.open_resource(path, &args).await?;
-        Ok(self.register(path, resource.unwrap_file(), OpenOpts::read_write()).await)
+        let (resource, generation) = self.open_resource_on(path, &args).await?;
+        Ok(self
+            .register(path, resource.unwrap_file(), generation, OpenOpts::read_write())
+            .await)
     }
 
-    async fn read_at(&self, f: BFile, offset: u64, len: u32) -> Result<Vec<u8>> {
+    async fn read_at_now(&self, f: BFile, offset: u64, len: u32) -> Result<Vec<u8>> {
         let h = self.handle(f)?;
         let file = self.readable_file(&h, offset + len as u64).await?;
         let mut buf = vec![0u8; len as usize];
@@ -615,9 +945,9 @@ impl Backend for SmbBackend {
         }
     }
 
-    async fn write_at(&self, f: BFile, offset: u64, data: &[u8]) -> Result<u32> {
+    async fn write_at_now(&self, f: BFile, offset: u64, data: &[u8]) -> Result<u32> {
         let h = self.handle(f)?;
-        let file = h.file.lock().clone();
+        let file = self.current_file(&h).await?;
         let n = file
             .write_at(data, offset)
             .await
@@ -625,29 +955,18 @@ impl Backend for SmbBackend {
         Ok(n as u32)
     }
 
-    async fn flush(&self, f: BFile) -> Result<()> {
+    async fn flush_now(&self, f: BFile) -> Result<()> {
         let h = self.handle(f)?;
-        let file = h.file.lock().clone();
+        let file = self.current_file(&h).await?;
         file.flush().await.map_err(Error::Io)
     }
 
-    async fn close(&self, f: BFile) -> Result<()> {
-        let h = match self.open.lock().remove(&f.0) {
-            Some(h) => h,
-            None => return Ok(()),
-        };
-        let file = h.file.lock().clone();
-        file.close()
-            .await
-            .map_err(|e| map_smb_err(e, h.path.as_str()))
-    }
-
-    async fn set_len(&self, path: &RPath, f: Option<BFile>, len: u64) -> Result<()> {
+    async fn set_len_now(&self, path: &RPath, f: Option<BFile>, len: u64) -> Result<()> {
         let info = smb::FileEndOfFileInformation { end_of_file: len };
         if let Some(f) = f {
             let h = self.handle(f)?;
             // The handle may not have been opened with write access.
-            let file = h.file.lock().clone();
+            let file = self.current_file(&h).await?;
             match file.set_info(info).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -670,7 +989,7 @@ impl Backend for SmbBackend {
         r
     }
 
-    async fn set_attr(&self, path: &RPath, _f: Option<BFile>, set: &SetAttr) -> Result<()> {
+    async fn set_attr_now(&self, path: &RPath, _f: Option<BFile>, set: &SetAttr) -> Result<()> {
         // FILETIME 0 means "do not change", so only the requested fields are set.
         let attributes = match set.readonly {
             Some(true) => smb::FileAttributes::new().with_readonly(true),
@@ -702,7 +1021,7 @@ impl Backend for SmbBackend {
         r
     }
 
-    async fn mkdir(&self, path: &RPath) -> Result<()> {
+    async fn mkdir_now(&self, path: &RPath) -> Result<()> {
         let args = FileCreateArgs {
             disposition: smb::CreateDisposition::Create,
             attributes: smb::FileAttributes::new().with_directory(true),
@@ -715,15 +1034,7 @@ impl Backend for SmbBackend {
         close_resource(resource, path).await
     }
 
-    async fn unlink(&self, path: &RPath) -> Result<()> {
-        self.delete(path, false).await
-    }
-
-    async fn rmdir(&self, path: &RPath) -> Result<()> {
-        self.delete(path, true).await
-    }
-
-    async fn rename(&self, from: &RPath, to: &RPath, replace: bool) -> Result<()> {
+    async fn rename_now(&self, from: &RPath, to: &RPath, replace: bool) -> Result<()> {
         let args = FileCreateArgs::make_open_existing(
             smb::FileAccessMask::new()
                 .with_delete(true)
@@ -746,7 +1057,7 @@ impl Backend for SmbBackend {
         r
     }
 
-    async fn statfs(&self) -> Result<FsStat> {
+    async fn statfs_now(&self) -> Result<FsStat> {
         let args = FileCreateArgs {
             disposition: smb::CreateDisposition::Open,
             attributes: smb::FileAttributes::new(),
@@ -819,6 +1130,9 @@ pub fn map_smb_err(e: smb::Error, ctx: &str) -> Error {
             _ => Error::Io(e),
         },
         E::TransportError(e) => Error::Offline(format!("{ctx}: {e}")),
+        // The session this handle belonged to has been closed (a reconnect, or
+        // the connection dropped): the remote is not there for it any more.
+        E::ConnectionStopped => Error::Offline(format!("{ctx}: the connection was closed")),
         E::OperationTimeout(task, d) => {
             Error::Timeout(format!("{ctx}: {task:?} after {}s", d.as_secs()))
         }
@@ -900,5 +1214,67 @@ mod tests {
         let b = SmbBackend::new("t", target());
         let err = b.stat(&RPath::root()).await.unwrap_err();
         assert!(err.is_retryable(), "{err}");
+    }
+
+    fn local_target(port: u16) -> SmbTarget {
+        SmbTarget {
+            host: "127.0.0.1".into(),
+            port,
+            ..target()
+        }
+    }
+
+    /// A NAS spinning its disks up: the host takes connections, the reply to
+    /// the request it already has just takes longer than usual. That must be
+    /// waited for, not turned into an error after a fixed deadline.
+    #[tokio::test]
+    async fn a_slow_reply_from_a_server_that_is_there_is_waited_for() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        let b = SmbBackend::new("t", local_target(port));
+        let slow = SLOW_AFTER + Duration::from_secs(2);
+        let started = Instant::now();
+        let got = b
+            .patient("test", async {
+                tokio::time::sleep(slow).await;
+                Ok(42)
+            })
+            .await;
+        assert_eq!(got.unwrap(), 42);
+        assert!(started.elapsed() >= slow);
+    }
+
+    /// Nothing listening any more: report it as offline as soon as the reply is
+    /// late, without sitting out the whole wake-up budget.
+    #[tokio::test]
+    async fn a_server_that_is_gone_is_reported_offline_without_the_long_wait() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let b = SmbBackend::new("t", local_target(port));
+        let started = Instant::now();
+        let err = b
+            .patient("test", std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Offline(_)), "{err}");
+        assert!(
+            started.elapsed() < SLOW_AFTER + REACH_TIMEOUT + Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_library_deadline_leaves_the_decision_to_us() {
+        assert_eq!(client_config().connection.timeout, Some(LIBRARY_TIMEOUT));
+        assert!(LIBRARY_TIMEOUT > WAKE_BUDGET);
+        assert!(SLOW_AFTER < WAKE_BUDGET);
     }
 }
