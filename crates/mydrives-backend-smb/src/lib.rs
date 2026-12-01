@@ -87,6 +87,9 @@ const REACH_REUSE: Duration = Duration::from_secs(5);
 /// what it still holds when the session goes, and a dead connection never
 /// answers at all - which used to add 10 s to every reconnect.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How long one session setup attempt may take before it is abandoned for a
+/// fresh connection. See `connect`.
+const CONNECT_ATTEMPT: Duration = Duration::from_secs(15);
 /// How often a request that finds no session may try to set one up itself.
 const LAZY_RECONNECT_EVERY: Duration = Duration::from_secs(3);
 /// Minimum gap between re-opens of the same handle, so reading past the end of a
@@ -696,30 +699,60 @@ impl Backend for SmbBackend {
             return Err(Error::Offline(format!("{}: {why}", self.target.url())));
         }
 
-        let client = Client::new(client_config());
-        let unc = self.unc(&RPath::root())?;
-        let user = self.target.user.clone();
-        let password = self.target.password.clone();
-
-        let connect = client.share_connect(&unc, &user, password);
-        let established = self
-            .patient("connect", async {
-                connect
-                    .await
-                    .map_err(|e| map_smb_err(e, &self.target.url()))
-            })
-            .await;
-        if let Err(e) = established {
-            let _ = tokio::time::timeout(CLOSE_WAIT, client.close()).await;
-            return Err(e);
+        // Session setup is retried on a fresh connection rather than waited out
+        // on one. Unlike a request on a working session - which a busy NAS
+        // answers late, but answers - a setup either completes in a second or
+        // two or not at all: on 2026-12-01 a QNAP left one NEGOTIATE unanswered
+        // for the whole 90 s, and a new connection a minute later was up in
+        // 2 s. A disk that really is spinning up costs one extra attempt at
+        // most; the next one goes through once the disks are up.
+        let started = Instant::now();
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let client = Client::new(client_config());
+            let unc = self.unc(&RPath::root())?;
+            let connect = client.share_connect(&unc, &self.target.user, self.target.password.clone());
+            let outcome = tokio::time::timeout(CONNECT_ATTEMPT, connect).await;
+            match outcome {
+                Ok(Ok(())) => {
+                    let generation = self.generations.fetch_add(1, Ordering::AcqRel) + 1;
+                    *self.session.lock() = Some(Session {
+                        generation,
+                        client: Arc::new(client),
+                    });
+                    tracing::info!(target_url = %self.target.url(), attempt, "SMB session established");
+                    return Ok(());
+                }
+                Ok(Err(e)) => {
+                    let _ = tokio::time::timeout(CLOSE_WAIT, client.close()).await;
+                    return Err(map_smb_err(e, &self.target.url()));
+                }
+                Err(_) => {
+                    // Abandoned on the side: a connection that never answered
+                    // the setup is unlikely to answer a LOGOFF either.
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(CLOSE_WAIT, client.close()).await;
+                    });
+                }
+            }
+            if let (Err(why), _) = self.reachable().await {
+                return Err(Error::Offline(format!("{}: {why}", self.target.url())));
+            }
+            if started.elapsed() + CONNECT_ATTEMPT > WAKE_BUDGET {
+                return Err(Error::Timeout(format!(
+                    "connect: {} accepts connections but did not set up a session in {} attempts ({} s)",
+                    self.target.server(),
+                    attempt,
+                    started.elapsed().as_secs()
+                )));
+            }
+            tracing::info!(
+                target_url = %self.target.url(),
+                attempt,
+                "session setup got no answer; trying again on a new connection"
+            );
         }
-        let generation = self.generations.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.session.lock() = Some(Session {
-            generation,
-            client: Arc::new(client),
-        });
-        tracing::info!(target_url = %self.target.url(), "SMB session established");
-        Ok(())
     }
 
     async fn disconnect(&self) -> Result<()> {

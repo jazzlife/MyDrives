@@ -395,3 +395,72 @@ async fn open_handles_survive_a_reconnect() {
     backend.close(reader).await.expect("close reader");
     cleanup(&backend, &dir).await.expect("cleanup");
 }
+
+/// A session setup the server never answers is abandoned for a new connection
+/// instead of being waited on. On 2026-12-01 a QNAP left one NEGOTIATE
+/// unanswered for 90 s while a fresh connection a minute later was up in 2 s.
+///
+/// A proxy in front of the server swallows the first connection that sends
+/// anything (the reachability check connects and sends nothing) and passes the
+/// rest through.
+#[tokio::test]
+async fn a_session_setup_that_goes_unanswered_is_retried_on_a_new_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(real) = target() else {
+        eprintln!("skipping: MYDRIVES_SMB_HOST not set");
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = format!("{}:{}", real.host, real.port);
+    let swallowed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = swallowed.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else { return };
+            let upstream = upstream.clone();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut first = vec![0u8; 4096];
+                let n = match client.read(&mut first).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    // Never answered: read and drop until the client gives up.
+                    let mut sink = vec![0u8; 4096];
+                    while let Ok(n) = client.read(&mut sink).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await else { return };
+                if server.write_all(&first[..n]).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+
+    let target = SmbTarget {
+        host: "127.0.0.1".into(),
+        port,
+        ..real
+    };
+    let backend = SmbBackend::new("live", target);
+    let started = std::time::Instant::now();
+    backend
+        .connect()
+        .await
+        .expect("connect after the first setup went unanswered");
+    assert!(
+        swallowed.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the first setup should have been swallowed and a second one made"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+    backend.stat(&RPath::root()).await.expect("the session works");
+    backend.disconnect().await.unwrap();
+}
