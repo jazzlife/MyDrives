@@ -61,6 +61,21 @@ impl MetaCache {
         }
     }
 
+    /// The last attributes known for `path`, however old.
+    ///
+    /// Only for answering while the remote cannot be asked: an outdated size
+    /// or time does far less harm than an error, which the OS remembers. FUSE-T
+    /// was seen turning a few failed `getattr`s of a folder into a lasting "no
+    /// such file" for the entries under it, hidden even from later listings.
+    pub fn attr_stale(&self, path: &RPath) -> Option<Attr> {
+        self.attrs.lock().get(path.as_str()).map(|(attr, _)| *attr)
+    }
+
+    /// The last listing known for `path`, however old. See [`Self::attr_stale`].
+    pub fn dir_stale(&self, path: &RPath) -> Option<Arc<Vec<DirEntry>>> {
+        self.dirs.lock().get(path.as_str()).map(|(entries, _)| entries.clone())
+    }
+
     pub fn put_attr(&self, path: &RPath, attr: Attr) {
         self.attrs
             .lock()
@@ -171,6 +186,28 @@ mod tests {
         c.put_attr(&RPath::new("/x"), Attr::file(1));
         std::thread::sleep(Duration::from_millis(5));
         assert!(c.attr(&RPath::new("/x")).is_none());
+    }
+
+    #[test]
+    fn stale_answers_outlive_the_ttl_but_not_an_invalidation() {
+        let c = MetaCache::new(Duration::from_millis(0), Duration::from_millis(0));
+        let dir = RPath::new("/d");
+        c.put_dir(
+            &dir,
+            Arc::new(vec![DirEntry {
+                name: "f".into(),
+                attr: Attr::file(3),
+            }]),
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(c.dir(&dir).is_none(), "expired for ordinary use");
+        assert_eq!(c.dir_stale(&dir).expect("still known").len(), 1);
+        assert_eq!(c.attr_stale(&RPath::new("/d/f")).expect("seeded").size, 3);
+
+        // Our own change makes what we knew wrong, not merely old.
+        c.invalidate(&RPath::new("/d/f"));
+        assert!(c.attr_stale(&RPath::new("/d/f")).is_none());
+        assert!(c.dir_stale(&dir).is_none());
     }
 
     #[test]

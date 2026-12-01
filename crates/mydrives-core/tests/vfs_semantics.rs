@@ -370,3 +370,171 @@ async fn concurrent_readers_share_one_backend() {
     }
     assert_eq!(vfs.stats().open_handles, 0);
 }
+
+/// A backend whose remote can be switched off, as a NAS that stops answering.
+struct Unplugged {
+    inner: MemBackend,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl Unplugged {
+    fn check(&self) -> mydrives_core::Result<()> {
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            Err(mydrives_core::Error::Offline("unplugged".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl mydrives_core::Backend for Unplugged {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn caps(&self) -> mydrives_core::types::Caps {
+        self.inner.caps()
+    }
+    async fn connect(&self) -> mydrives_core::Result<()> {
+        self.check()?;
+        self.inner.connect().await
+    }
+    async fn disconnect(&self) -> mydrives_core::Result<()> {
+        self.inner.disconnect().await
+    }
+    async fn stat(&self, p: &RPath) -> mydrives_core::Result<mydrives_core::types::Attr> {
+        self.check()?;
+        self.inner.stat(p).await
+    }
+    async fn readdir(&self, p: &RPath) -> mydrives_core::Result<Vec<mydrives_core::types::DirEntry>> {
+        self.check()?;
+        self.inner.readdir(p).await
+    }
+    async fn open(&self, p: &RPath, o: OpenOpts) -> mydrives_core::Result<mydrives_core::BFile> {
+        self.check()?;
+        self.inner.open(p, o).await
+    }
+    async fn create(&self, p: &RPath) -> mydrives_core::Result<mydrives_core::BFile> {
+        self.check()?;
+        self.inner.create(p).await
+    }
+    async fn read_at(&self, f: mydrives_core::BFile, off: u64, len: u32) -> mydrives_core::Result<Vec<u8>> {
+        self.check()?;
+        self.inner.read_at(f, off, len).await
+    }
+    async fn write_at(&self, f: mydrives_core::BFile, off: u64, d: &[u8]) -> mydrives_core::Result<u32> {
+        self.check()?;
+        self.inner.write_at(f, off, d).await
+    }
+    async fn flush(&self, f: mydrives_core::BFile) -> mydrives_core::Result<()> {
+        self.inner.flush(f).await
+    }
+    async fn close(&self, f: mydrives_core::BFile) -> mydrives_core::Result<()> {
+        self.inner.close(f).await
+    }
+    async fn set_len(&self, p: &RPath, f: Option<mydrives_core::BFile>, len: u64) -> mydrives_core::Result<()> {
+        self.check()?;
+        self.inner.set_len(p, f, len).await
+    }
+    async fn set_attr(&self, p: &RPath, f: Option<mydrives_core::BFile>, a: &SetAttr) -> mydrives_core::Result<()> {
+        self.check()?;
+        self.inner.set_attr(p, f, a).await
+    }
+    async fn mkdir(&self, p: &RPath) -> mydrives_core::Result<()> {
+        self.check()?;
+        self.inner.mkdir(p).await
+    }
+    async fn unlink(&self, p: &RPath) -> mydrives_core::Result<()> {
+        self.check()?;
+        self.inner.unlink(p).await
+    }
+    async fn rmdir(&self, p: &RPath) -> mydrives_core::Result<()> {
+        self.check()?;
+        self.inner.rmdir(p).await
+    }
+    async fn rename(&self, a: &RPath, b: &RPath, r: bool) -> mydrives_core::Result<()> {
+        self.check()?;
+        self.inner.rename(a, b, r).await
+    }
+    async fn statfs(&self) -> mydrives_core::Result<mydrives_core::types::FsStat> {
+        self.check()?;
+        self.inner.statfs().await
+    }
+}
+
+/// While the remote is not answering, what was already known is served - the
+/// root, a folder's listing, a file's attributes - instead of an error the OS
+/// would remember. Measured on 2026-12-01 with FUSE-T: a few failed `getattr`s
+/// of the root during a 35 s stall, and two folders stayed hidden from every
+/// later listing of a server that was answering again.
+#[tokio::test]
+async fn a_remote_that_stops_answering_leaves_what_was_known_in_place() {
+    let backend = Arc::new(Unplugged {
+        inner: fixture("t"),
+        down: std::sync::atomic::AtomicBool::new(false),
+    });
+    let vfs = Vfs::new(
+        backend.clone(),
+        VfsOptions {
+            // Everything expires at once, so each call below would have to ask
+            // the remote.
+            attr_ttl: Duration::ZERO,
+            dir_ttl: Duration::ZERO,
+            ..VfsOptions::default()
+        },
+    );
+    let (docs, _) = vfs.lookup(ROOT_INO, "docs").await.unwrap();
+    let before = vfs.readdir(docs).await.unwrap().len();
+    let root = vfs.getattr(ROOT_INO).await.unwrap();
+    let readme = vfs.stat_path(&RPath::new("/docs/readme.txt")).await.unwrap();
+
+    backend.down.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    assert_eq!(vfs.getattr(ROOT_INO).await.unwrap().kind, root.kind);
+    assert_eq!(vfs.lookup(ROOT_INO, "docs").await.unwrap().0, docs);
+    assert_eq!(vfs.readdir(docs).await.unwrap().len(), before);
+    assert_eq!(
+        vfs.stat_path(&RPath::new("/docs/readme.txt")).await.unwrap().size,
+        readme.size
+    );
+
+    // Something never seen still fails, and as a network failure - not as
+    // "no such file", which would be a lie the OS caches.
+    let err = vfs.stat_path(&RPath::new("/never-seen")).await.unwrap_err();
+    assert!(err.is_retryable(), "{err}");
+
+    // Reading needs the remote; old attributes do not make bytes appear.
+    let fh = vfs.open_path(&RPath::new("/docs/readme.txt"), OpenOpts::read_only()).await;
+    assert!(fh.is_err(), "opening a file needs the remote");
+
+    // Back up: the remote is asked again and its answer wins.
+    backend.down.store(false, std::sync::atomic::Ordering::Relaxed);
+    vfs.unlink_path(&RPath::new("/docs/readme.txt")).await.unwrap();
+    assert_eq!(vfs.readdir(docs).await.unwrap().len(), before - 1);
+}
+
+/// statfs must not fail, ever: one error answered to FUSE-T's STATFS left the
+/// whole volume answering "Socket is not connected" until it was unmounted
+/// (measured on 2026-12-01). The last figures stand in while the remote cannot
+/// be asked, and a remote never heard from gets plausible ones.
+#[tokio::test]
+async fn statfs_answers_even_when_the_remote_does_not() {
+    let backend = Arc::new(Unplugged {
+        inner: fixture("t"),
+        down: std::sync::atomic::AtomicBool::new(true),
+    });
+    let vfs = Vfs::new(backend.clone(), VfsOptions::default());
+    let unknown = vfs.statfs().await.expect("statfs must not fail");
+    assert!(unknown.free_bytes > 0, "zero free space would make Finder refuse copies");
+
+    let fresh = Vfs::new(backend.clone(), VfsOptions::default());
+    backend.down.store(false, std::sync::atomic::Ordering::Relaxed);
+    let real = fresh.statfs().await.unwrap();
+    backend.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    let again = fresh.statfs().await.expect("statfs must not fail");
+    assert_eq!(again.total_bytes, real.total_bytes);
+    assert_eq!(again.free_bytes, real.free_bytes);
+}

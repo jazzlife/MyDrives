@@ -138,6 +138,21 @@ pub struct FsStat {
     pub free_files: u64,
 }
 
+impl FsStat {
+    /// Figures for a remote that has never told us its capacity. statfs has no
+    /// way to say "unknown", and an error breaks a FUSE-T volume outright (see
+    /// `Vfs::statfs`); zero free space would make Finder refuse every copy.
+    /// Plenty of room is the lesser evil - the server still refuses a write
+    /// that does not fit.
+    pub fn unknown() -> Self {
+        FsStat {
+            total_bytes: 1 << 40,
+            free_bytes: 1 << 40,
+            ..FsStat::default()
+        }
+    }
+}
+
 impl Default for FsStat {
     fn default() -> Self {
         FsStat {

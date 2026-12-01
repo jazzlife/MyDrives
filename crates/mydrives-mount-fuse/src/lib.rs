@@ -1092,15 +1092,22 @@ impl fuser::Filesystem for FuseFs {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        match self.rt.block_on(self.vfs.statfs()) {
-            Ok(st) => {
-                let bsize = st.block_size.max(512);
-                let blocks = st.total_bytes / bsize as u64;
-                let free = st.free_bytes / bsize as u64;
-                reply.statfs(blocks, free, free, st.total_files, st.free_files, bsize, 255, bsize)
+        // From a task, like the other remote-bound requests: answered inline,
+        // a slow server held FUSE-T's one reader thread and with it every other
+        // request on the volume. `Vfs::statfs` never fails (an error here takes
+        // a FUSE-T volume down), so the error arm is only a formality.
+        let vfs = self.vfs.clone();
+        self.rt.spawn(async move {
+            match vfs.statfs().await {
+                Ok(st) => {
+                    let bsize = st.block_size.max(512);
+                    let blocks = st.total_bytes / bsize as u64;
+                    let free = st.free_bytes / bsize as u64;
+                    reply.statfs(blocks, free, free, st.total_files, st.free_files, bsize, 255, bsize)
+                }
+                Err(e) => reply.error(errno(&e)),
             }
-            Err(e) => reply.error(errno(&e)),
-        }
+        });
     }
 }
 

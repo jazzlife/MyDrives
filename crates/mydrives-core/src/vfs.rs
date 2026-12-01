@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 
@@ -28,6 +28,13 @@ use crate::path::RPath;
 use crate::types::{
     Attr, Caps, DirEntry, Fh, FileKind, FsStat, Ino, OpenOpts, SetAttr, ROOT_INO,
 };
+
+/// How long one statfs answer is reused. Finder asks on nearly every refresh,
+/// and free space does not need to be right to the second.
+const STATFS_TTL: Duration = Duration::from_secs(30);
+/// With earlier figures in hand, how long a fresh statfs may take before those
+/// are served instead. See [`Vfs::statfs`].
+const STATFS_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
 pub struct VfsOptions {
@@ -145,6 +152,8 @@ pub struct Vfs {
     size_floors: Mutex<HashMap<String, u64>>,
     /// Listings being walked right now, with the pages that have arrived.
     partials: Mutex<HashMap<String, Arc<Vec<DirEntry>>>>,
+    /// The last capacity figures the remote gave, and when. See [`Vfs::statfs`].
+    last_statfs: Mutex<Option<(FsStat, Instant)>>,
     next_fh: AtomicU64,
     counters: Counters,
 }
@@ -160,6 +169,7 @@ impl Vfs {
             epochs: Mutex::new(HashMap::new()),
             size_floors: Mutex::new(HashMap::new()),
             partials: Mutex::new(HashMap::new()),
+            last_statfs: Mutex::new(None),
             next_fh: AtomicU64::new(1),
             counters: Counters::default(),
         })
@@ -301,10 +311,11 @@ impl Vfs {
         if path.is_root() {
             // Some servers refuse QUERY_INFO on the share root itself; synthesize a
             // directory for those. Connection-level failures must still propagate,
-            // or an offline NAS would look like an empty mounted drive.
+            // or an offline NAS would look like an empty mounted drive - unless we
+            // have seen the root before, in which case what we saw is the answer.
             let attr = match self.count_call(self.backend.stat(path).await) {
                 Ok(a) => a,
-                Err(e) if e.is_retryable() => return Err(e),
+                Err(e) if e.is_retryable() => return self.stale_attr(path, e),
                 Err(_) => Attr::dir(),
             };
             self.meta.put_attr(path, attr);
@@ -335,10 +346,31 @@ impl Vfs {
                 self.meta.put_absent(path);
                 return Err(e);
             }
+            Err(e) if e.is_retryable() => return self.stale_attr(path, e),
             Err(e) => return Err(e),
         };
         self.meta.put_attr(path, attr);
         Ok(self.with_floor(path, attr))
+    }
+
+    /// The answer to a stat the remote could not give right now: the last
+    /// attributes we had, if any, otherwise the failure.
+    ///
+    /// An error is what the OS remembers. A Finder window open on a NAS that
+    /// stopped answering for half a minute was seen losing folders for good:
+    /// FUSE-T took a handful of failed `getattr`s of the parent as "these names
+    /// are gone" and went on hiding them after the server was back, without
+    /// asking us again. An outdated size or date harms nobody in comparison,
+    /// and is replaced as soon as the remote answers.
+    fn stale_attr(&self, path: &RPath, e: Error) -> Result<Attr> {
+        match self.meta.attr_stale(path) {
+            Some(attr) => {
+                tracing::debug!(%path, error = %e, "remote not answering; using the last known attributes");
+                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(self.with_floor(path, attr))
+            }
+            None => Err(e),
+        }
     }
 
     /// The directory's entries, walking the backend a page at a time.
@@ -397,7 +429,18 @@ impl Vfs {
             );
         }
         self.partials.lock().remove(path.as_str());
-        self.count_call(walked)?;
+        if let Err(e) = self.count_call(walked) {
+            // Same reasoning as `stale_attr`: a listing we had is a better
+            // answer than an error while the remote cannot be asked.
+            return match (e.is_retryable(), self.meta.dir_stale(path)) {
+                (true, Some(entries)) => {
+                    tracing::debug!(%path, error = %e, "remote not answering; using the last known listing");
+                    self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    Ok(entries)
+                }
+                _ => Err(e),
+            };
+        }
         let entries = Arc::new(all);
         self.meta.put_dir(path, entries.clone());
         Ok(entries)
@@ -570,8 +613,47 @@ impl Vfs {
         self.stat_path(path).await
     }
 
+    /// Capacity and free space. Never fails, and never keeps the caller long.
+    ///
+    /// A failed statfs is not a small thing on macOS: measured on 2026-12-01,
+    /// one error answered to FUSE-T's STATFS and the whole volume stopped
+    /// working - every later `ls` and `df` on it failed with "Socket is not
+    /// connected", or hung, until it was unmounted. Finder asks for this on
+    /// nearly every window refresh, so a NAS that is slow for a moment (disks
+    /// spinning up) used to take the drive down with it.
+    ///
+    /// So: an answer is reused for [`STATFS_TTL`]; past that, the remote gets
+    /// [`STATFS_PATIENCE`] to give a fresh one before the previous figures are
+    /// served again; and with no figures at all yet, an error becomes
+    /// [`FsStat::unknown`]. The `Result` stays so the mount layers need not
+    /// change, but it is always `Ok`.
     pub async fn statfs(&self) -> Result<FsStat> {
-        self.count_call(self.backend.statfs().await)
+        let last = *self.last_statfs.lock();
+        if let Some((st, at)) = last {
+            if at.elapsed() < STATFS_TTL {
+                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(st);
+            }
+        }
+        let ask = self.backend.statfs();
+        let answer = match last {
+            Some(_) => tokio::time::timeout(STATFS_PATIENCE, ask).await.ok(),
+            None => Some(ask.await),
+        };
+        match answer.map(|r| self.count_call(r)) {
+            Some(Ok(st)) => {
+                *self.last_statfs.lock() = Some((st, Instant::now()));
+                Ok(st)
+            }
+            Some(Err(e)) => {
+                tracing::debug!(error = %e, "statfs failed; answering with the last known figures");
+                Ok(last.map(|(st, _)| st).unwrap_or_else(FsStat::unknown))
+            }
+            None => {
+                tracing::debug!("statfs is slow; answering with the last known figures");
+                Ok(last.map(|(st, _)| st).unwrap_or_else(FsStat::unknown))
+            }
+        }
     }
 
     fn forget_path(&self, path: &RPath) {
