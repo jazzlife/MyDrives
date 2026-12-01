@@ -60,6 +60,15 @@ pub struct MountSpec {
 pub trait MountSession: Send + Sync {
     fn mountpoint(&self) -> String;
     fn unmount(self: Box<Self>) -> Result<()>;
+
+    /// Is the OS still being served by this mount? `false` means the layer
+    /// under it stopped on its own - FUSE-T's helper crashing, for one - and
+    /// the volume is gone while we still count it as mounted. The watchdog
+    /// mounts the drive again when it sees that (see `MountManager`). Must be
+    /// cheap and must not block: it is asked on every watchdog round.
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 pub trait MountProvider: Send + Sync {

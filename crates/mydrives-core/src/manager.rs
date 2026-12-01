@@ -484,6 +484,24 @@ impl MountManager {
                 let Some(mgr) = weak.upgrade() else { return };
                 let Some(vfs) = mgr.vfs_of(&id) else { return };
 
+                // The volume itself can go while the remote is fine: the mount
+                // layer stopped under us. Probing the remote says nothing
+                // about that, so it is asked separately - and answered by
+                // mounting again, from a task of its own, since tidying up the
+                // old mount ends this watchdog.
+                let lost = mgr
+                    .remotes
+                    .lock()
+                    .get(&id)
+                    .and_then(|r| r.session.as_ref())
+                    .is_some_and(|s| !s.is_alive());
+                if lost {
+                    let again = mgr.clone();
+                    let id = id.clone();
+                    mgr.rt.spawn(async move { again.mount_again(id).await });
+                    return;
+                }
+
                 match vfs.backend().stat(&RPath::root()).await {
                     Ok(_) => {
                         backoff = Duration::from_secs(1);
@@ -528,6 +546,46 @@ impl MountManager {
         });
         if let Some(r) = self.remotes.lock().get_mut(&owner_id) {
             r.watchdog = Some(handle);
+        }
+    }
+
+    /// Brings back a drive whose volume went away while it was mounted.
+    ///
+    /// The old mount is taken down first (its session, helper and backend),
+    /// then the drive is mounted afresh, and that is retried with backoff for
+    /// as long as it is still wanted: it stops when the user disconnects or
+    /// removes the drive, or when something else mounts it.
+    async fn mount_again(self: Arc<Self>, id: String) {
+        tracing::warn!(
+            remote = %id,
+            "the drive's volume went away (its mount layer stopped); mounting it again"
+        );
+        if let Err(e) = self.unmount(&id).await {
+            tracing::debug!(remote = %id, error = %e, "taking down the lost mount reported an error");
+        }
+        let mut delay = Duration::from_secs(2);
+        let mut attempt = 0u32;
+        loop {
+            let wanted = self
+                .remotes
+                .lock()
+                .get(&id)
+                .map(|r| !r.cfg.detached && !r.state.is_live());
+            if wanted != Some(true) {
+                return;
+            }
+            attempt += 1;
+            match self.mount(&id).await {
+                Ok(mountpoint) => {
+                    tracing::info!(remote = %id, mountpoint = %mountpoint, attempt, "mounted again");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(remote = %id, attempt, error = %e, "mounting again failed; will retry")
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(60));
         }
     }
 }
@@ -748,4 +806,111 @@ mod tests {
 
     static TEST_RT: std::sync::LazyLock<tokio::runtime::Runtime> =
         std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().expect("test runtime"));
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A mount layer that can die under its volume, as FUSE-T's helper does.
+    struct Fragile {
+        alive: Arc<AtomicBool>,
+        mounts: Arc<AtomicUsize>,
+    }
+
+    struct FragileSession {
+        alive: Arc<AtomicBool>,
+        path: String,
+    }
+
+    impl MountSession for FragileSession {
+        fn mountpoint(&self) -> String {
+            self.path.clone()
+        }
+        fn unmount(self: Box<Self>) -> Result<()> {
+            Ok(())
+        }
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+    }
+
+    impl MountProvider for Fragile {
+        fn name(&self) -> &'static str {
+            "fragile"
+        }
+        fn probe(&self) -> Result<()> {
+            Ok(())
+        }
+        fn supports(&self, target: &MountTarget) -> bool {
+            matches!(target, MountTarget::Path(_))
+        }
+        fn mount(
+            &self,
+            spec: &MountSpec,
+            _vfs: Arc<Vfs>,
+            _rt: tokio::runtime::Handle,
+        ) -> Result<Box<dyn MountSession>> {
+            self.mounts.fetch_add(1, Ordering::SeqCst);
+            self.alive.store(true, Ordering::SeqCst);
+            Ok(Box::new(FragileSession {
+                alive: self.alive.clone(),
+                path: spec.target.display(),
+            }))
+        }
+    }
+
+    struct MemFactory;
+    impl BackendFactory for MemFactory {
+        fn build(&self, _cfg: &RemoteConfig) -> Result<Arc<dyn Backend>> {
+            Ok(Arc::new(crate::backends::mem::fixture("m")))
+        }
+    }
+
+    /// The volume went away while the drive counted as mounted (FUSE-T's
+    /// helper crashed on 2026-12-01 and the agent reported the QNAP drive
+    /// mounted for an hour after). The watchdog has to notice and mount again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_volume_that_goes_away_is_mounted_again() {
+        let alive = Arc::new(AtomicBool::new(false));
+        let mounts = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn MountProvider> = Arc::new(Fragile {
+            alive: alive.clone(),
+            mounts: mounts.clone(),
+        });
+        let mut config = AppConfig::default();
+        config.general.probe_secs = 5;
+        let dir = std::env::temp_dir().join(format!("mydrives-remount-{}", std::process::id()));
+        config.remotes.push(RemoteConfig {
+            id: "m".into(),
+            label: String::new(),
+            automount: false,
+            detached: false,
+            readonly: false,
+            provider: None,
+            drive: None,
+            mountpoint: Some(dir.display().to_string()),
+            backend: crate::config::BackendConfig::Mem(crate::config::MemConfig { fixture: true }),
+        });
+        let mgr = MountManager::new(
+            tokio::runtime::Handle::current(),
+            vec![provider],
+            Arc::new(MemFactory),
+            &config,
+        );
+        mgr.mount("m").await.expect("first mount");
+        assert_eq!(mounts.load(Ordering::SeqCst), 1);
+
+        alive.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while mounts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(mounts.load(Ordering::SeqCst), 2, "the lost volume was not mounted again");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(mgr.status()[0].state, MountState::Mounted { .. }) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(matches!(mgr.status()[0].state, MountState::Mounted { .. }), "{:?}", mgr.status()[0].state);
+
+        mgr.unmount("m").await.unwrap();
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

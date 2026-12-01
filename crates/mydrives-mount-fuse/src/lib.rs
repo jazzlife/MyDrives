@@ -240,9 +240,22 @@ impl MountProvider for FuseProvider {
             )));
         }
 
+        // Remembered now, while the helper still shows its arguments: one that
+        // crashes turns into a nameless zombie that `end_fuse_t_helper` (which
+        // finds helpers by their arguments) can no longer recognise or reap.
+        #[cfg(all(target_os = "macos", feature = "macfuse"))]
+        let helpers = if fuse_t::is_installed() {
+            fuse_t_helpers(&path, false)
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(all(target_os = "macos", feature = "macfuse")))]
+        let helpers = Vec::new();
+
         Ok(Box::new(FuseMount {
             path,
             session: Mutex::new(Some(session)),
+            helpers,
         }))
     }
 }
@@ -297,6 +310,21 @@ fn which(bin: &str) -> Option<PathBuf> {
 struct FuseMount {
     path: PathBuf,
     session: Mutex<Option<BackgroundSession>>,
+    /// FUSE-T helper pids serving this mount (our children), for reaping.
+    helpers: Vec<i32>,
+}
+
+impl FuseMount {
+    /// Collects the exit status of helpers that already ended - a crashed one
+    /// stays a zombie for as long as the agent runs otherwise. Never blocks,
+    /// and only ever touches this mount's own children.
+    fn reap_helpers(&self) {
+        #[cfg(unix)]
+        for &pid in &self.helpers {
+            let mut status = 0;
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        }
+    }
 }
 
 impl MountSession for FuseMount {
@@ -324,13 +352,17 @@ impl MountSession for FuseMount {
         if forced {
             end_fuse_t_helper(&self.path);
         }
+        // A session whose thread already ended lost its volume before we got
+        // here (see `is_alive`); there is nothing left to unmount, and the
+        // "not mounted" that follows is not a reason to refuse the disconnect.
+        let already_gone = !self.is_alive();
         let session = self.session.lock().take();
         let result = match session {
             Some(s) => match s.umount_and_join() {
                 Ok(()) => Ok(()),
                 // The forced unmount already cleared it, so fuser then finding
                 // nothing mounted is the expected outcome, not a failure.
-                Err(_) if forced => Ok(()),
+                Err(_) if forced || already_gone => Ok(()),
                 Err(e) => Err(Error::Backend(format!(
                     "unmounting {} failed: {e}",
                     self.path.display()
@@ -341,7 +373,20 @@ impl MountSession for FuseMount {
         if !forced {
             end_fuse_t_helper(&self.path);
         }
+        self.reap_helpers();
         result
+    }
+
+    /// The session thread runs for as long as the kernel side is connected.
+    /// When FUSE-T's helper dies the socket closes and the thread ends - while
+    /// nothing else in the agent notices. Measured on 2026-12-01: the helper
+    /// of a QNAP drive crashed, the volume vanished from Finder, and the agent
+    /// went on reporting it mounted and probing the NAS for an hour.
+    fn is_alive(&self) -> bool {
+        self.session
+            .lock()
+            .as_ref()
+            .is_some_and(|s| !s.guard.is_finished())
     }
 }
 
