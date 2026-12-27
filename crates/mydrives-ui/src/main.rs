@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Vec2};
 
 use mydrives_core::config::{
-    BackendConfig, FtpConfig, MyboxConfig, OAuthConfig, RemoteConfig, SecretRef, SmbConfig,
+    split_host_port, BackendConfig, FtpConfig, MyboxConfig, OAuthConfig, RemoteConfig, SecretRef,
+    SmbConfig,
 };
 use mydrives_core::manager::{MountState, RemoteStatus};
 use mydrives_core::update::{UpdateState, UpdateStatus};
@@ -692,27 +693,6 @@ fn kind_label(kind: &str) -> &str {
         "mem" => "테스트",
         other => other,
     }
-}
-
-/// `nas.example.com:5445` 처럼 포트가 붙어 들어온 주소를 갈라 놓습니다.
-///
-/// NAS 관리 화면도, 공유 주소도 포트를 붙여 보여 주므로 사람은 그대로 붙여
-/// 넣습니다. IPv6 주소(`[::1]:445`)와 포트 없는 주소는 건드리지 않습니다.
-fn split_host_port(raw: &str) -> Option<(String, u16)> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.starts_with('[') {
-        return None;
-    }
-    let (host, port) = raw.rsplit_once(':')?;
-    // IPv6 주소에는 콜론이 여러 개입니다 - 포트가 아니라 주소의 일부입니다.
-    if host.contains(':') || host.trim().is_empty() {
-        return None;
-    }
-    let port: u16 = port.trim().parse().ok()?;
-    if port == 0 {
-        return None;
-    }
-    Some((host.trim().to_string(), port))
 }
 
 /// 공유 폴더 칸에 적힌 것을 **공유 이름**과 **그 안의 경로**로 가릅니다.

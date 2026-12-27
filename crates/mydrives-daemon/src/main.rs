@@ -446,12 +446,18 @@ fn inline_secret(backend: &mut mydrives_core::config::BackendConfig, secret: Str
 }
 
 async fn handle(
-    req: Request,
+    mut req: Request,
     manager: Arc<MountManager>,
     config: Arc<Mutex<AppConfig>>,
     shutdown: Arc<tokio::sync::Notify>,
     updates: Arc<updater::Updater>,
 ) -> (Response, bool) {
+    if let Request::Add { remote, .. }
+    | Request::Test { remote, .. }
+    | Request::ListShares { remote, .. } = &mut req
+    {
+        remote.backend.normalize();
+    }
     match req {
         Request::Ping => (
             Response::Pong {

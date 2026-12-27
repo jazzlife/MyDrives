@@ -179,6 +179,46 @@ impl BackendConfig {
             BackendConfig::Mem(_) => "mem",
         }
     }
+
+    /// Moves a port written into the address (`nas.example.com:5445`) to the
+    /// port field, where every backend looks for it.
+    ///
+    /// The settings window splits it, but a config saved before it did, one
+    /// edited by hand and the CLI's `--host` all still carry it. Handing the
+    /// whole string to the `smb` crate happened to work; looking it up as a
+    /// host name does not, and 0.3.4 took such drives down for good with "no
+    /// such host". The port in the address wins: the field next to it is then
+    /// only the default nobody typed.
+    pub fn normalize(&mut self) {
+        let (host, port) = match self {
+            BackendConfig::Smb(c) => (&mut c.host, &mut c.port),
+            BackendConfig::Ftp(c) => (&mut c.host, &mut c.port),
+            _ => return,
+        };
+        if let Some((bare, given)) = split_host_port(host) {
+            *host = bare;
+            *port = given;
+        }
+    }
+}
+
+/// Splits `nas.example.com:5445` into the host and the port. `None` when there
+/// is no port to split off - an IPv6 address has colons of its own and is left
+/// alone.
+pub fn split_host_port(raw: &str) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if raw.starts_with('[') {
+        return None;
+    }
+    let (host, port) = raw.rsplit_once(':')?;
+    if host.contains(':') || host.trim().is_empty() {
+        return None;
+    }
+    let port: u16 = port.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.trim().to_string(), port))
 }
 
 /// A service signed into with OAuth as a desktop app: Google Drive, and
@@ -372,8 +412,14 @@ impl AppConfig {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .map_err(|e| Error::InvalidArgument(format!("{}: {e}", path.display()))),
+            Ok(text) => {
+                let mut cfg: AppConfig = toml::from_str(&text)
+                    .map_err(|e| Error::InvalidArgument(format!("{}: {e}", path.display())))?;
+                for remote in &mut cfg.remotes {
+                    remote.backend.normalize();
+                }
+                Ok(cfg)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
             Err(e) => Err(Error::Io(e)),
         }
@@ -439,6 +485,53 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The config 0.1.x left behind on two Windows machines, which 0.3.4
+    /// stopped being able to mount.
+    #[test]
+    fn a_port_saved_inside_the_address_is_moved_to_its_field() {
+        let dir = std::env::temp_dir().join(format!("mydrives-hostport-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[remote]]
+id = "docs"
+[remote.backend]
+kind = "smb"
+host = "nas.example.com:5445"
+port = 445
+share = "docs"
+
+[[remote]]
+id = "web"
+[remote.backend]
+kind = "ftp"
+host = "ftp.example.com:2121"
+
+[[remote]]
+id = "plain"
+[remote.backend]
+kind = "smb"
+host = "nas.example.com"
+port = 4455
+share = "plain"
+"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_from(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = cfg.unwrap();
+        let address = |id: &str| match &cfg.get(id).unwrap().backend {
+            BackendConfig::Smb(c) => (c.host.clone(), c.port),
+            BackendConfig::Ftp(c) => (c.host.clone(), c.port),
+            _ => unreachable!(),
+        };
+        assert_eq!(address("docs"), ("nas.example.com".into(), 5445));
+        assert_eq!(address("web"), ("ftp.example.com".into(), 2121));
+        assert_eq!(address("plain"), ("nas.example.com".into(), 4455));
+    }
 
     #[test]
     fn roundtrip_toml() {
