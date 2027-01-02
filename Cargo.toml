@@ -17,7 +17,12 @@ members = [
 # `cargo test --workspace` build the vendored fuser on its own - and on Windows
 # that fails looking for libfuse. It is a dependency of the FUSE provider on the
 # platforms that have one, and nothing else.
-exclude = ["vendor/fuser"]
+exclude = ["vendor/fuser", "vendor/smb-transport"]
+
+# One fix on top of 0.12.1: a reset connection ends, instead of being read
+# forever. See vendor/smb-transport/README-MYDRIVES.md.
+[patch.crates-io]
+smb-transport = { path = "vendor/smb-transport" }
 
 [workspace.package]
 version = "0.3.7"

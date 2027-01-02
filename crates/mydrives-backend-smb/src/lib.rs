@@ -1646,4 +1646,27 @@ mod tests {
         assert!(LIBRARY_TIMEOUT > WAKE_BUDGET);
         assert!(SLOW_AFTER < WAKE_BUDGET);
     }
+
+    /// The library ends a connection only for `NotConnected`; any other error
+    /// makes it read again, and a reset comes back on every read. Fails with
+    /// the published `smb-transport` 0.12.1, see `vendor/smb-transport`.
+    #[tokio::test]
+    async fn a_reset_connection_is_reported_as_gone() {
+        use smb::transport::{SmbTransport, SmbTransportRead, TcpTransport, TransportError};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut transport = Box::new(TcpTransport::new(Duration::from_secs(5)));
+        let (connected, accepted) = tokio::join!(
+            SmbTransport::connect(transport.as_mut(), "nas", listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        connected.unwrap();
+        let (server, _) = accepted.unwrap();
+        server.set_zero_linger().unwrap();
+        drop(server);
+
+        let (mut read, _write) = transport.split().unwrap();
+        let got = SmbTransportRead::receive_exact(read.as_mut(), &mut [0u8; 4]).await;
+        assert!(matches!(got, Err(TransportError::NotConnected)), "{got:?}");
+    }
 }

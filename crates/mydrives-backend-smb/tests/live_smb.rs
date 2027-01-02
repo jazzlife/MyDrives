@@ -480,7 +480,8 @@ struct Line {
 }
 
 impl Line {
-    async fn to(upstream: String) -> Line {
+    /// `reset`: connections end with a reset (RST) instead of a goodbye (FIN).
+    async fn to(upstream: String, reset: bool) -> Line {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -496,6 +497,9 @@ impl Line {
         let (frozen, used) = (line.frozen.subscribe(), line.used.clone());
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
+                if reset {
+                    client.set_zero_linger().unwrap();
+                }
                 let upstream = upstream.clone();
                 let (mut closed, silent) = (closed.clone(), silent.clone());
                 let (frozen, used) = (frozen.clone(), used.clone());
@@ -562,9 +566,9 @@ impl Line {
 }
 
 /// [`setup`], with a [`Line`] in between.
-async fn setup_on_a_line(name: &str) -> Option<(Arc<SmbBackend>, RPath, Line)> {
+async fn setup_on_a_line(name: &str, reset: bool) -> Option<(Arc<SmbBackend>, RPath, Line)> {
     let real = target()?;
-    let line = Line::to(format!("{}:{}", real.host, real.port)).await;
+    let line = Line::to(format!("{}:{}", real.host, real.port), reset).await;
     let target = SmbTarget { host: "127.0.0.1".into(), port: line.port, ..real };
     let backend = Arc::new(SmbBackend::new("live", target));
     backend.connect().await.expect("connect");
@@ -579,7 +583,20 @@ async fn setup_on_a_line(name: &str) -> Option<(Arc<SmbBackend>, RPath, Line)> {
 /// and so did everything after it until the watchdog came round.
 #[tokio::test]
 async fn a_closed_connection_is_replaced_without_an_error() {
-    let Some((backend, dir, line)) = setup_on_a_line("closed").await else { return };
+    every_request_survives_losing_the_connection("closed", false).await;
+}
+
+/// The same with a reset. The library read a reset connection over and over
+/// instead of ending it, so nobody was told and a CPU core was busy for good:
+/// `vendor/smb-transport/README-MYDRIVES.md`.
+#[tokio::test]
+async fn a_reset_connection_is_replaced_without_an_error() {
+    every_request_survives_losing_the_connection("reset", true).await;
+}
+
+async fn every_request_survives_losing_the_connection(name: &str, reset: bool) {
+    let Some((backend, dir, line)) = setup_on_a_line(name, reset).await else { return };
+    let started = std::time::Instant::now();
     let path = dir.join("open.txt");
     let file = backend.create(&path).await.expect("create");
     backend.write_at(file, 0, b"before ").await.expect("write");
@@ -604,6 +621,9 @@ async fn a_closed_connection_is_replaced_without_an_error() {
     backend.rename(&dir.join("sub"), &dir.join("sub2"), false).await.expect("rename");
     cut().await;
     backend.rmdir(&dir.join("sub2")).await.expect("rmdir");
+    // Noticed at once, not after the 5 s a request may take before it is late.
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
 
     backend.close(file).await.expect("close");
     cleanup(&backend, &dir).await.expect("cleanup");
@@ -614,7 +634,7 @@ async fn a_closed_connection_is_replaced_without_an_error() {
 /// waking its disks: 90 s of waiting, then errors.
 #[tokio::test]
 async fn a_connection_that_died_silently_is_replaced_without_an_error() {
-    let Some((backend, dir, line)) = setup_on_a_line("silent").await else { return };
+    let Some((backend, dir, line)) = setup_on_a_line("silent", false).await else { return };
     let path = dir.join("open.txt");
     let file = backend.create(&path).await.expect("create");
     backend.write_at(file, 0, b"before ").await.expect("write");
@@ -641,7 +661,7 @@ async fn a_connection_that_died_silently_is_replaced_without_an_error() {
 /// answers what it was asked. Its session is not at fault and is kept.
 #[tokio::test]
 async fn a_server_that_stands_still_keeps_its_session() {
-    let Some((backend, dir, line)) = setup_on_a_line("frozen").await else { return };
+    let Some((backend, dir, line)) = setup_on_a_line("frozen", false).await else { return };
     let before = line.connections();
     line.frozen.send_replace(true);
     let thaw = async {
