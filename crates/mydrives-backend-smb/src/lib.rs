@@ -73,6 +73,15 @@ const WAKE_BUDGET: Duration = Duration::from_secs(90);
 /// How often to re-ask, while waiting, whether the server is still reachable,
 /// so a network that drops mid-wait is noticed without sitting out the budget.
 const RECHECK_EVERY: Duration = Duration::from_secs(15);
+/// How long a session with a late request gets to answer a trivial question
+/// before it is compared with a new one.
+const ASK_AGAIN: Duration = Duration::from_secs(3);
+/// The same while file contents are on their way. Everything else queues behind
+/// them, and 1 MiB on a slow uplink takes its time without anything being wrong.
+const ASK_AGAIN_IN_TRANSFER: Duration = Duration::from_secs(10);
+/// Minimum gap between replacing sessions that went silent, so a link too slow
+/// for the rule above costs one reconnect and not a string of them.
+const REPLACE_COOLDOWN: Duration = Duration::from_secs(90);
 /// The client library's own per-reply deadline. Longer than [`WAKE_BUDGET`] so
 /// the decision to give up is ours, made with the reachability answer in hand;
 /// the library default (10 s) is exactly the deadline that failed.
@@ -161,13 +170,42 @@ struct OpenFile {
 struct Session {
     generation: u64,
     client: Arc<Client>,
+    /// When the server last answered anything on this session.
+    heard: Arc<Mutex<Instant>>,
+}
+
+/// How waiting for a request ended.
+enum Outcome<T> {
+    /// It finished, one way or the other.
+    Done(Result<T>),
+    /// It did not, and there is no better session to ask.
+    GaveUp(Error),
+    /// Its session has been replaced; no answer will come on the old one.
+    SessionReplaced,
+}
+
+/// Counts one read or write of file contents for as long as it lives.
+struct Transfer<'a>(&'a AtomicU64);
+
+impl<'a> Transfer<'a> {
+    fn begin(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Transfer(count)
+    }
+}
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub struct SmbBackend {
     id: String,
     target: SmbTarget,
     session: Mutex<Option<Session>>,
-    generations: AtomicU64,
+    /// The number of the newest session. Watched by requests on older ones.
+    newest: tokio::sync::watch::Sender<u64>,
     open: Mutex<HashMap<u64, Arc<OpenFile>>>,
     next_handle: AtomicU64,
     /// The last reachability answer and when it was given. Held across the
@@ -177,6 +215,12 @@ pub struct SmbBackend {
     connecting: tokio::sync::Mutex<()>,
     /// When a request last tried to reconnect by itself. See `live_session`.
     last_lazy_connect: tokio::sync::Mutex<Option<Instant>>,
+    /// One request at a time asks whether the session is dead. See `is_dead`.
+    examining: tokio::sync::Mutex<()>,
+    /// When a silent session was last replaced.
+    last_replaced: Mutex<Option<Instant>>,
+    /// Reads and writes of file contents under way.
+    transfers: AtomicU64,
 }
 
 /// What every session is configured with: the library's 10 s reply deadline
@@ -193,12 +237,15 @@ impl SmbBackend {
             id: id.into(),
             target,
             session: Mutex::new(None),
-            generations: AtomicU64::new(0),
+            newest: tokio::sync::watch::Sender::new(0),
             open: Mutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
             reach: tokio::sync::Mutex::new(None),
             connecting: tokio::sync::Mutex::new(()),
             last_lazy_connect: tokio::sync::Mutex::new(None),
+            examining: tokio::sync::Mutex::new(()),
+            last_replaced: Mutex::new(None),
+            transfers: AtomicU64::new(0),
         }
     }
 
@@ -229,29 +276,122 @@ impl SmbBackend {
         (answer, true)
     }
 
-    /// Runs one backend operation, waiting out a server that is slow but there.
+    /// Runs one request, waiting out a server that is slow but there.
     ///
     /// Most requests finish inside [`SLOW_AFTER`] and this costs them nothing.
     /// One that does not raises the question a timeout alone cannot answer: is
-    /// the server busy, or gone? A host that no longer accepts TCP connections
-    /// is gone, and the operation fails at once as `Offline` - as quickly as
-    /// the old fixed deadline did. A host that does is waited for, up to
-    /// [`WAKE_BUDGET`], asking again every [`RECHECK_EVERY`] in case the
-    /// network drops meanwhile.
+    /// the server busy, or gone - or is it only this connection? See
+    /// [`Self::overdue`].
     ///
-    /// The operation is waited on, never restarted: a NAS answers the request
-    /// it already holds as soon as its disks are up, and resending would only
-    /// queue a second copy behind the first.
+    /// For requests that must not reach the server twice (create, delete,
+    /// rename). Everything else goes through [`Self::patient_again`].
     async fn patient<T>(&self, what: &str, op: impl Future<Output = Result<T>>) -> Result<T> {
-        let mut op = std::pin::pin!(op);
-        if let Ok(done) = tokio::time::timeout(SLOW_AFTER, op.as_mut()).await {
-            return done;
+        let on = self.session.lock().clone();
+        match self.attend(what, on.as_ref(), op).await {
+            Outcome::Done(done) => {
+                if let (Err(Error::Offline(_)), Some(on)) = (&done, &on) {
+                    self.retire(on);
+                }
+                done
+            }
+            Outcome::GaveUp(e) => Err(e),
+            Outcome::SessionReplaced => Err(self.lost(what)),
         }
+    }
+
+    /// [`Self::patient`] for a request that may be sent twice: one whose
+    /// connection turns out to be gone is run again on a new one, and whoever
+    /// asked sees a delay instead of an error.
+    ///
+    /// The connection going is not the server going. It happens when the
+    /// machine slept, when the Wi-Fi changed, when a router forgot the
+    /// connection or the NAS closed it - and in all of them a new connection
+    /// works at once, which is why disconnecting and reconnecting by hand did.
+    async fn patient_again<T, F>(&self, what: &str, make: impl Fn() -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let on = self.session.lock().clone();
+        let first = match self.attend(what, on.as_ref(), make()).await {
+            Outcome::Done(Err(e @ Error::Offline(_))) => Err(e),
+            Outcome::Done(done) => return done,
+            Outcome::GaveUp(e) => return Err(e),
+            Outcome::SessionReplaced => Err(self.lost(what)),
+        };
+        // Without a session this request was the reconnect already.
+        let Some(on) = on else { return first };
+        self.retire(&on);
+        tracing::debug!(what, "the connection was gone; asking again on a new one");
+        self.patient(what, make()).await
+    }
+
+    fn lost(&self, what: &str) -> Error {
+        Error::Offline(format!(
+            "{what}: the connection to {} was lost",
+            self.target.server()
+        ))
+    }
+
+    /// Waits for `op`, which was started on the session `on`.
+    ///
+    /// The request is waited on, never restarted: a NAS answers the request it
+    /// already holds as soon as its disks are up, and resending would only
+    /// queue a second copy behind the first.
+    ///
+    /// It also keeps running while the server is being checked. It may need
+    /// the same check itself - a request without a session sets one up, see
+    /// [`Self::live_session`] - and then holds the `reach` lock, or is next in
+    /// line for it. Left unpolled it would never let go, and this wait would
+    /// never end: on 2027-01-01 that kept a drive offline for 21 hours, until
+    /// the user disconnected it by hand.
+    async fn attend<T>(
+        &self,
+        what: &str,
+        on: Option<&Session>,
+        op: impl Future<Output = Result<T>>,
+    ) -> Outcome<T> {
+        let mut op = std::pin::pin!(op);
+        let done = match tokio::time::timeout(SLOW_AFTER, op.as_mut()).await {
+            Ok(done) => done,
+            Err(_) => tokio::select! {
+                biased;
+                done = op.as_mut() => done,
+                verdict = self.overdue(what, on) => return match verdict {
+                    Some(e) => Outcome::GaveUp(e),
+                    None => Outcome::SessionReplaced,
+                },
+                _ = tokio::time::sleep(WAKE_BUDGET - SLOW_AFTER) => {
+                    return Outcome::GaveUp(Error::Timeout(format!(
+                        "{what}: {} accepts connections but has not answered in {} s",
+                        self.target.server(),
+                        WAKE_BUDGET.as_secs()
+                    )))
+                }
+            },
+        };
+        // An error is an answer too, unless it says there was none.
+        if let (Some(on), false) = (on, matches!(&done, Err(e) if e.is_retryable())) {
+            *on.heard.lock() = Instant::now();
+        }
+        Outcome::Done(done)
+    }
+
+    /// Watches over a request that is late, and returns once waiting for it has
+    /// no point any more: an error when the server itself is gone, `None` when
+    /// only the session was and a new one has taken its place.
+    ///
+    /// - A host that no longer accepts TCP connections is gone.
+    /// - A host that does may be a NAS waking its disks, and is waited for.
+    /// - Unless a *new* session is answered while this one stays silent: then
+    ///   the server is fine and the connection is dead. Up to 0.3.6 that looked
+    ///   like the case before it, and every request sat out [`WAKE_BUDGET`].
+    async fn overdue(&self, what: &str, on: Option<&Session>) -> Option<Error> {
         let started = Instant::now();
+        let mut newest = self.newest.subscribe();
         loop {
             match self.reachable().await {
                 (Err(why), _) => {
-                    return Err(Error::Offline(format!(
+                    return Some(Error::Offline(format!(
                         "{what}: {} stopped answering ({why})",
                         self.target.server()
                     )))
@@ -265,24 +405,180 @@ impl SmbBackend {
                 ),
                 (Ok(()), false) => {}
             }
-            let waited = SLOW_AFTER + started.elapsed();
-            let left = WAKE_BUDGET.saturating_sub(waited);
-            if left.is_zero() {
+            let Some(on) = on else {
+                // No session to compare: the request is setting one up, which
+                // has its own deadlines.
+                tokio::time::sleep(RECHECK_EVERY).await;
+                continue;
+            };
+            let replaced = async {
+                let _ = newest.wait_for(|n| *n > on.generation).await;
+            };
+            tokio::select! {
+                _ = replaced => return None,
+                _ = async {
+                    self.replace_if_dead(on).await;
+                    tokio::time::sleep(RECHECK_EVERY).await;
+                } => {}
+            }
+        }
+    }
+
+    /// Puts a new session in the place of `on` if the server answers on a new
+    /// one but not on `on`.
+    async fn replace_if_dead(&self, on: &Session) {
+        // One question for all the requests that are waiting; the others see
+        // the new session when it is there.
+        let Ok(_examining) = self.examining.try_lock() else { return };
+        let ask = self.answers(&on.client);
+        let mut ask = std::pin::pin!(ask);
+        let patience = if self.transfers.load(Ordering::Relaxed) > 0 {
+            ASK_AGAIN_IN_TRANSFER
+        } else {
+            ASK_AGAIN
+        };
+        let silent = match tokio::time::timeout(patience, ask.as_mut()).await {
+            Ok(true) => {
+                *on.heard.lock() = Instant::now();
+                return;
+            }
+            Ok(false) => false,
+            Err(_) => true,
+        };
+        if silent
+            && (on.heard.lock().elapsed() < patience
+                || self.last_replaced.lock().is_some_and(|at| at.elapsed() < REPLACE_COOLDOWN))
+        {
+            return;
+        }
+        let Ok(_connecting) = self.connecting.try_lock() else { return };
+        let fresh = async {
+            let client = self.set_up().await.ok()?;
+            self.answers(&client).await.then_some(client)
+        };
+        let fresh = tokio::select! {
+            biased;
+            // It was only slow after all.
+            true = ask.as_mut(), if silent => {
+                *on.heard.lock() = Instant::now();
+                return;
+            }
+            fresh = tokio::time::timeout(CONNECT_ATTEMPT, fresh) => fresh.ok().flatten(),
+        };
+        if let Some(client) = fresh {
+            tracing::info!(
+                target_url = %self.target.url(),
+                "the connection was dead although the server is fine; continuing on a new one"
+            );
+            *self.last_replaced.lock() = Some(Instant::now());
+            self.install(client);
+        }
+    }
+
+    /// Does the server answer on this connection? Any answer counts.
+    async fn answers(&self, client: &Client) -> bool {
+        let args = FileCreateArgs::make_open_existing(
+            smb::FileAccessMask::new().with_file_read_attributes(true),
+        );
+        let Ok(unc) = self.unc(&RPath::root()) else { return false };
+        match client.create_file(&unc, &args).await {
+            // Dropped, it closes itself on the side.
+            Ok(_resource) => true,
+            Err(e) => !map_smb_err(e, "/").is_retryable(),
+        }
+    }
+
+    /// One attempt at a connection with a session on it.
+    async fn set_up(&self) -> std::result::Result<Client, smb::Error> {
+        let client = Client::new(client_config());
+        let unc = UncPath::new(&self.target.server())
+            .and_then(|u| u.with_share(&self.target.share))?;
+        client
+            .share_connect(&unc, &self.target.user, self.target.password.clone())
+            .await?;
+        Ok(client)
+    }
+
+    /// Sets up a session, for as long as the server is there and it takes.
+    /// Callers hold `connecting`.
+    async fn establish(&self) -> Result<()> {
+        // Nothing listening at all is the one case that should fail fast. Asked
+        // separately because a NAS with sleeping disks accepts the connection
+        // at once and then takes its time over the session setup.
+        if let (Err(why), _) = self.reachable().await {
+            return Err(Error::Offline(format!("{}: {why}", self.target.url())));
+        }
+
+        // Session setup is retried on a fresh connection rather than waited out
+        // on one. Unlike a request on a working session - which a busy NAS
+        // answers late, but answers - a setup either completes in a second or
+        // two or not at all: on 2026-12-01 a QNAP left one NEGOTIATE unanswered
+        // for the whole 90 s, and a new connection a minute later was up in
+        // 2 s. A disk that really is spinning up costs one extra attempt at
+        // most; the next one goes through once the disks are up.
+        let started = Instant::now();
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            // An attempt given up on closes its connection as it is dropped: one
+            // that never answered the setup would not answer a LOGOFF either.
+            match tokio::time::timeout(CONNECT_ATTEMPT, self.set_up()).await {
+                Ok(Ok(client)) => {
+                    self.install(client);
+                    tracing::info!(target_url = %self.target.url(), attempt, "SMB session established");
+                    return Ok(());
+                }
+                Ok(Err(e)) => return Err(map_smb_err(e, &self.target.url())),
+                Err(_) => {}
+            }
+            if let (Err(why), _) = self.reachable().await {
+                return Err(Error::Offline(format!("{}: {why}", self.target.url())));
+            }
+            if started.elapsed() + CONNECT_ATTEMPT > WAKE_BUDGET {
                 return Err(Error::Timeout(format!(
-                    "{what}: {} accepts connections but has not answered in {} s",
+                    "connect: {} accepts connections but did not set up a session in {} attempts ({} s)",
                     self.target.server(),
-                    waited.as_secs()
+                    attempt,
+                    started.elapsed().as_secs()
                 )));
             }
-            if let Ok(done) = tokio::time::timeout(left.min(RECHECK_EVERY), op.as_mut()).await {
-                tracing::debug!(
-                    what,
-                    ms = (SLOW_AFTER + started.elapsed()).as_millis() as u64,
-                    ok = done.is_ok(),
-                    "a slow request finished"
-                );
-                return done;
+            tracing::info!(
+                target_url = %self.target.url(),
+                attempt,
+                "session setup got no answer; trying again on a new connection"
+            );
+        }
+    }
+
+    /// Makes `client` the session everything uses from now on.
+    fn install(&self, client: Client) {
+        let mut old = None;
+        self.newest.send_modify(|newest| {
+            *newest += 1;
+            old = self.session.lock().replace(Session {
+                generation: *newest,
+                client: Arc::new(client),
+                heard: Arc::new(Mutex::new(Instant::now())),
+            });
+        });
+        if let Some(old) = old {
+            abandon(old);
+        }
+    }
+
+    /// Stops using `on`, whose connection is gone, so that the next request
+    /// sets up a new one instead of failing on it as well.
+    fn retire(&self, on: &Session) {
+        let gone = {
+            let mut session = self.session.lock();
+            match &*session {
+                Some(current) if current.generation == on.generation => session.take(),
+                _ => None,
             }
+        };
+        if let Some(gone) = gone {
+            tracing::info!(target_url = %self.target.url(), "the connection is gone; the next request makes a new one");
+            abandon(gone);
         }
     }
 
@@ -359,8 +655,15 @@ impl SmbBackend {
             return self.session();
         }
         *last = Some(Instant::now());
+        // The watchdog may be connecting already; what it gets is ours as well.
+        let _one_at_a_time = self.connecting.lock().await;
+        if let Ok(session) = self.session() {
+            return Ok(session);
+        }
         tracing::info!(target_url = %self.target.url(), "no session; reconnecting for a waiting request");
-        self.connect().await?;
+        self.establish().await?;
+        // The limit is for a server that is away, not for one that answered.
+        *last = None;
         self.session()
     }
 
@@ -404,6 +707,17 @@ impl SmbBackend {
     ) -> Result<(Resource, u64)> {
         let session = self.live_session().await?;
         let unc = self.unc(path)?;
+        let session = match session.client.create_file(&unc, args).await {
+            Ok(resource) => return Ok((resource, session.generation)),
+            // The connection was closed some time ago and this is the first
+            // request to find out. It never left this machine, so even a
+            // create or a delete can simply start over.
+            Err(e) if never_sent(&e) => {
+                self.retire(&session);
+                self.live_session().await?
+            }
+            Err(e) => return Err(map_smb_err(e, path.as_str())),
+        };
         let resource = session
             .client
             .create_file(&unc, args)
@@ -675,8 +989,12 @@ impl Backend for SmbBackend {
     async fn connect(&self) -> Result<()> {
         // The watchdog and a waiting request (`live_session`) may both decide
         // to reconnect; two sessions set up side by side would only replace
-        // each other.
+        // each other. Whoever had to wait takes what the other one got.
+        let known = *self.newest.borrow();
         let _one_at_a_time = self.connecting.lock().await;
+        if *self.newest.borrow() > known && self.session().is_ok() {
+            return Ok(());
+        }
 
         // Drop any previous session first: after a sleep/wake the old TCP
         // connection is dead. Its open handles are kept; each is re-opened on
@@ -687,72 +1005,9 @@ impl Backend for SmbBackend {
         // deadline to every reconnect.
         let old = self.session.lock().take();
         if let Some(old) = old {
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(CLOSE_WAIT, old.client.close()).await;
-            });
+            abandon(old);
         }
-
-        // Nothing listening at all is the one case that should fail fast. Asked
-        // separately because a NAS with sleeping disks accepts the connection
-        // at once and then takes its time over the session setup.
-        if let (Err(why), _) = self.reachable().await {
-            return Err(Error::Offline(format!("{}: {why}", self.target.url())));
-        }
-
-        // Session setup is retried on a fresh connection rather than waited out
-        // on one. Unlike a request on a working session - which a busy NAS
-        // answers late, but answers - a setup either completes in a second or
-        // two or not at all: on 2026-12-01 a QNAP left one NEGOTIATE unanswered
-        // for the whole 90 s, and a new connection a minute later was up in
-        // 2 s. A disk that really is spinning up costs one extra attempt at
-        // most; the next one goes through once the disks are up.
-        let started = Instant::now();
-        let mut attempt = 0u32;
-        loop {
-            attempt += 1;
-            let client = Client::new(client_config());
-            let unc = self.unc(&RPath::root())?;
-            let connect = client.share_connect(&unc, &self.target.user, self.target.password.clone());
-            let outcome = tokio::time::timeout(CONNECT_ATTEMPT, connect).await;
-            match outcome {
-                Ok(Ok(())) => {
-                    let generation = self.generations.fetch_add(1, Ordering::AcqRel) + 1;
-                    *self.session.lock() = Some(Session {
-                        generation,
-                        client: Arc::new(client),
-                    });
-                    tracing::info!(target_url = %self.target.url(), attempt, "SMB session established");
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    let _ = tokio::time::timeout(CLOSE_WAIT, client.close()).await;
-                    return Err(map_smb_err(e, &self.target.url()));
-                }
-                Err(_) => {
-                    // Abandoned on the side: a connection that never answered
-                    // the setup is unlikely to answer a LOGOFF either.
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(CLOSE_WAIT, client.close()).await;
-                    });
-                }
-            }
-            if let (Err(why), _) = self.reachable().await {
-                return Err(Error::Offline(format!("{}: {why}", self.target.url())));
-            }
-            if started.elapsed() + CONNECT_ATTEMPT > WAKE_BUDGET {
-                return Err(Error::Timeout(format!(
-                    "connect: {} accepts connections but did not set up a session in {} attempts ({} s)",
-                    self.target.server(),
-                    attempt,
-                    started.elapsed().as_secs()
-                )));
-            }
-            tracing::info!(
-                target_url = %self.target.url(),
-                attempt,
-                "session setup got no answer; trying again on a new connection"
-            );
-        }
+        self.establish().await
     }
 
     async fn disconnect(&self) -> Result<()> {
@@ -772,18 +1027,18 @@ impl Backend for SmbBackend {
     }
 
     async fn stat(&self, path: &RPath) -> Result<Attr> {
-        self.patient("stat", self.attr_of(path)).await
+        self.patient_again("stat", || self.attr_of(path)).await
     }
 
     // Everything that talks to the server waits out a slow one the same way;
     // the work itself is in the `*_now` methods below.
 
     async fn readdir(&self, path: &RPath) -> Result<Vec<DirEntry>> {
-        self.patient("readdir", self.readdir_now(path)).await
+        self.patient_again("readdir", || self.readdir_now(path)).await
     }
 
     async fn open(&self, path: &RPath, opts: OpenOpts) -> Result<BFile> {
-        self.patient("open", self.open_now(path, opts)).await
+        self.patient_again("open", || self.open_now(path, opts)).await
     }
 
     async fn create(&self, path: &RPath) -> Result<BFile> {
@@ -791,15 +1046,17 @@ impl Backend for SmbBackend {
     }
 
     async fn read_at(&self, f: BFile, offset: u64, len: u32) -> Result<Vec<u8>> {
-        self.patient("read", self.read_at_now(f, offset, len)).await
+        let _under_way = Transfer::begin(&self.transfers);
+        self.patient_again("read", || self.read_at_now(f, offset, len)).await
     }
 
     async fn write_at(&self, f: BFile, offset: u64, data: &[u8]) -> Result<u32> {
-        self.patient("write", self.write_at_now(f, offset, data)).await
+        let _under_way = Transfer::begin(&self.transfers);
+        self.patient_again("write", || self.write_at_now(f, offset, data)).await
     }
 
     async fn flush(&self, f: BFile) -> Result<()> {
-        self.patient("flush", self.flush_now(f)).await
+        self.patient_again("flush", || self.flush_now(f)).await
     }
 
     async fn close(&self, f: BFile) -> Result<()> {
@@ -827,11 +1084,11 @@ impl Backend for SmbBackend {
     }
 
     async fn set_len(&self, path: &RPath, f: Option<BFile>, len: u64) -> Result<()> {
-        self.patient("truncate", self.set_len_now(path, f, len)).await
+        self.patient_again("truncate", || self.set_len_now(path, f, len)).await
     }
 
     async fn set_attr(&self, path: &RPath, f: Option<BFile>, set: &SetAttr) -> Result<()> {
-        self.patient("setattr", self.set_attr_now(path, f, set)).await
+        self.patient_again("setattr", || self.set_attr_now(path, f, set)).await
     }
 
     async fn mkdir(&self, path: &RPath) -> Result<()> {
@@ -851,7 +1108,7 @@ impl Backend for SmbBackend {
     }
 
     async fn statfs(&self) -> Result<FsStat> {
-        self.patient("statfs", self.statfs_now()).await
+        self.patient_again("statfs", || self.statfs_now()).await
     }
 }
 
@@ -991,7 +1248,9 @@ impl SmbBackend {
     async fn flush_now(&self, f: BFile) -> Result<()> {
         let h = self.handle(f)?;
         let file = self.current_file(&h).await?;
-        file.flush().await.map_err(Error::Io)
+        file.flush()
+            .await
+            .map_err(|e| map_smb_err(smb::Error::IoError(e), h.path.as_str()))
     }
 
     async fn set_len_now(&self, path: &RPath, f: Option<BFile>, len: u64) -> Result<()> {
@@ -1138,6 +1397,30 @@ async fn close_resource(resource: Resource, path: &RPath) -> Result<()> {
     .map_err(|e| map_smb_err(e, path.as_str()))
 }
 
+/// Lets go of a session that is no longer used. On the side, and not for long:
+/// a dead connection never answers the LOGOFF.
+fn abandon(session: Session) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(CLOSE_WAIT, session.client.close()).await;
+    });
+}
+
+/// The library's words for "this connection had already ended, so the request
+/// was not sent". It has no error of its own for that.
+const NEVER_SENT: &str = "Failed to send message to worker";
+
+fn never_sent(e: &smb::Error) -> bool {
+    matches!(e, smb::Error::MessageProcessingError(m) if m.contains(NEVER_SENT))
+}
+
+/// The same for errors of file reads, writes and flushes, which the library
+/// only passes on as text.
+fn says_connection_lost(text: &str) -> bool {
+    [NEVER_SENT, "Failed to receive message", "Client connection is stopped", "Transport error"]
+        .iter()
+        .any(|known| text.contains(known))
+}
+
 /// Translates SMB failures into the core error space. Connection-level problems
 /// must become `Offline`/`Timeout` so the mount manager retries instead of
 /// reporting a permanent failure to the user.
@@ -1160,9 +1443,13 @@ pub fn map_smb_err(e: smb::Error, ctx: &str) -> Error {
             | std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::UnexpectedEof => Error::Offline(format!("{ctx}: {e}")),
             std::io::ErrorKind::TimedOut => Error::Timeout(format!("{ctx}: {e}")),
+            _ if says_connection_lost(&e.to_string()) => Error::Offline(format!("{ctx}: {e}")),
             _ => Error::Io(e),
         },
         E::TransportError(e) => Error::Offline(format!("{ctx}: {e}")),
+        E::MessageProcessingError(m) if says_connection_lost(&m) => {
+            Error::Offline(format!("{ctx}: {m}"))
+        }
         // The session this handle belonged to has been closed (a reconnect, or
         // the connection dropped): the remote is not there for it any more.
         E::ConnectionStopped => Error::Offline(format!("{ctx}: the connection was closed")),
@@ -1302,6 +1589,55 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    /// A local server that takes every connection and says nothing.
+    async fn silent_server() -> SmbBackend {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        SmbBackend::new("t", local_target(port))
+    }
+
+    /// A request that finds no session sets one up, and that checks whether the
+    /// server is there - with the very lock `patient` needs for its own check.
+    /// On 2027-01-01 `patient` stopped polling the request while it waited for
+    /// that lock, the request held it, and the watchdog hung for 21 hours on a
+    /// NAS that was back after one minute.
+    #[tokio::test]
+    async fn a_request_that_is_itself_checking_the_server_is_not_frozen() {
+        let b = silent_server().await;
+        let request = b.patient("test", async {
+            let _checking = b.reach.lock().await;
+            tokio::time::sleep(SLOW_AFTER + Duration::from_secs(1)).await;
+            Ok(42)
+        });
+        let got = tokio::time::timeout(SLOW_AFTER + RECHECK_EVERY, request).await;
+        assert_eq!(got.expect("the request and the wait for it blocked each other").unwrap(), 42);
+    }
+
+    /// The same, one step removed: the request only queues for the lock. The
+    /// lock is handed to waiters in order, so one that is not being polled
+    /// when its turn comes keeps everybody behind it waiting.
+    #[tokio::test]
+    async fn a_request_queued_for_the_server_check_is_not_frozen() {
+        let b = Arc::new(silent_server().await);
+        let other = b.clone();
+        tokio::spawn(async move {
+            let _checking = other.reach.lock().await;
+            tokio::time::sleep(SLOW_AFTER + Duration::from_secs(1)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let request = b.patient("test", async {
+            let _ = b.reachable().await;
+            Ok(42)
+        });
+        let got = tokio::time::timeout(SLOW_AFTER + RECHECK_EVERY, request).await;
+        assert_eq!(got.expect("the request and the wait for it blocked each other").unwrap(), 42);
     }
 
     #[test]

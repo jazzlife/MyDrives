@@ -42,7 +42,7 @@ mod transport;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -66,6 +66,22 @@ use transport::Transport;
 /// into, so the mount claims a plausible, constant size. Quota errors surface
 /// where they actually happen - on the write.
 pub const NOMINAL_VOLUME: u64 = 1 << 40; // 1 TiB
+
+/// How long a pooled connection gets to answer a NOOP before it counts as dead.
+/// It is asked before every use, so this is also the delay a user sees after
+/// the machine slept or changed networks.
+const NOOP_WAIT: Duration = Duration::from_secs(5);
+/// A new connection, from dialling to being logged in.
+const OPEN_WAIT: Duration = Duration::from_secs(30);
+/// The reply to one command. FTP has no way to ask "are you still there?" on a
+/// connection that is waiting for a reply, and TCP alone never gives up on a
+/// peer that merely went quiet. Generous, because a NAS waking its disks is
+/// quiet too.
+const REPLY_WAIT: Duration = Duration::from_secs(60);
+/// A whole listing, which arrives as one reply.
+const LIST_WAIT: Duration = Duration::from_secs(180);
+/// How long a transfer may go without moving a single byte.
+const STALL_WAIT: Duration = Duration::from_secs(60);
 
 /// Largest file this backend will rewrite to satisfy a truncate to a non-zero
 /// length. FTP has no truncate, so it means download-then-upload.
@@ -225,6 +241,8 @@ type Stream<T> = ImplAsyncFtpStream<T>;
 struct Lease<T: Transport> {
     stream: Option<Stream<T>>,
     pool: Arc<Pool<T>>,
+    /// The pool's epoch when this was leased. See [`Pool::reply`].
+    epoch: u64,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -245,7 +263,9 @@ impl<T: Transport> Lease<T> {
 impl<T: Transport> Drop for Lease<T> {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.take() {
-            self.pool.idle.lock().push(stream);
+            if self.epoch == self.pool.epoch.load(Ordering::Acquire) {
+                self.pool.idle.lock().push(stream);
+            }
         }
     }
 }
@@ -254,6 +274,10 @@ struct Pool<T: Transport> {
     target: FtpTarget,
     idle: Mutex<Vec<Stream<T>>>,
     permits: Arc<Semaphore>,
+    /// Goes up when a connection stopped answering. Connections leased before
+    /// that do not come back to the pool: the one that is at fault would hand
+    /// its late reply to whoever used it next.
+    epoch: AtomicU64,
 }
 
 impl<T: Transport> Pool<T> {
@@ -270,25 +294,63 @@ impl<T: Transport> Pool<T> {
         // parking_lot lock across an await would make every future in this file
         // non-Send.
         let pooled = self.idle.lock().pop();
+        let epoch = self.epoch.load(Ordering::Acquire);
         if let Some(mut stream) = pooled {
             // A pooled connection may have been closed by an idle timeout while
-            // it sat there; one NOOP costs a round trip and saves a confusing
-            // error on the real command.
-            if stream.noop().await.is_ok() {
+            // it sat there, or have died without a word (sleep, another Wi-Fi,
+            // a router that forgot it); one NOOP costs a round trip and saves a
+            // confusing error, or an endless wait, on the real command.
+            if let Ok(Ok(())) = tokio::time::timeout(NOOP_WAIT, stream.noop()).await {
                 return Ok(Lease {
                     stream: Some(stream),
                     pool: self.clone(),
+                    epoch,
                     _permit: permit,
                 });
             }
+            // This was the one used last, so the others have been lying there
+            // for longer. Asking each of them would cost the same wait again.
+            self.idle.lock().clear();
         }
 
-        let stream = self.open().await?;
+        let stream = tokio::time::timeout(OPEN_WAIT, self.open())
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Timeout(format!(
+                    "{}: 연결은 됐지만 {}초 안에 로그인이 끝나지 않았습니다",
+                    self.target.url(),
+                    OPEN_WAIT.as_secs()
+                )))
+            })?;
         Ok(Lease {
             stream: Some(stream),
             pool: self.clone(),
+            epoch,
             _permit: permit,
         })
+    }
+
+    /// Waits for a reply, but not for good.
+    ///
+    /// Giving up leaves the connection with a reply still to come, which must
+    /// not reach the next command; raising the epoch keeps it out of the pool.
+    async fn reply<R>(
+        &self,
+        limit: Duration,
+        reply: impl std::future::Future<Output = suppaftp::FtpResult<R>>,
+    ) -> suppaftp::FtpResult<R> {
+        let mut reply = std::pin::pin!(reply);
+        match tokio::time::timeout(limit, reply.as_mut()).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+                self.idle.lock().clear();
+                Err(FtpError::ConnectionError(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("서버가 {}초 안에 응답하지 않았습니다", limit.as_secs()),
+                )))
+            }
+        }
     }
 
     async fn open(&self) -> Result<Stream<T>> {
@@ -399,6 +461,7 @@ impl<T: Transport> FtpBackend<T> {
                 target,
                 idle: Mutex::new(Vec::new()),
                 permits,
+                epoch: AtomicU64::new(0),
             }),
             open: Mutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
@@ -462,7 +525,7 @@ impl<T: Transport> FtpBackend<T> {
     async fn list_dir(&self, path: &RPath) -> Result<Vec<DirEntry>> {
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        let mlsd = lease.get().mlsd(Some(remote.as_str())).await;
+        let mlsd = self.pool.reply(LIST_WAIT, lease.get().mlsd(Some(remote.as_str()))).await;
         let lines = match mlsd {
             Ok(lines) => {
                 let mut out = Vec::with_capacity(lines.len());
@@ -474,7 +537,8 @@ impl<T: Transport> FtpBackend<T> {
                 return Ok(out);
             }
             Err(e) if is_unimplemented(&e) => {
-                lease.get().list(Some(remote.as_str())).await.map_err(|e| {
+                let list = lease.get().list(Some(remote.as_str()));
+                self.pool.reply(LIST_WAIT, list).await.map_err(|e| {
                     map_ftp_path_error(e, path)
                 })?
             }
@@ -491,12 +555,20 @@ impl<T: Transport> FtpBackend<T> {
     /// after proving it can be entered.
     async fn stat_path(&self, path: &RPath) -> Result<Attr> {
         if path.is_root() {
+            // What the root is needs no asking, but whether the server is there
+            // does: this is the question the watchdog asks, and up to 0.3.6 a
+            // drive whose server was gone went on being shown as connected.
+            // Leasing a connection asks it. With all of them busy the server
+            // is there, and waiting for a free one would say nothing more.
+            if self.pool.permits.available_permits() > 0 {
+                self.pool.lease().await?;
+            }
             return Ok(Attr::dir());
         }
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
 
-        match lease.get().mlst(Some(remote.as_str())).await {
+        match self.pool.reply(REPLY_WAIT, lease.get().mlst(Some(remote.as_str()))).await {
             Ok(line) => {
                 if let Parsed::Entry(e) = listing::parse_mlsd_line(line.trim_start()) {
                     return Ok(e.attr);
@@ -508,26 +580,33 @@ impl<T: Transport> FtpBackend<T> {
             Err(_) => {}
         }
 
-        match lease.get().size(remote.as_str()).await {
+        match self.pool.reply(REPLY_WAIT, lease.get().size(remote.as_str())).await {
             Ok(size) => {
-                let mtime = lease
-                    .get()
-                    .mdtm(remote.as_str())
+                let mtime = self
+                    .pool
+                    .reply(REPLY_WAIT, lease.get().mdtm(remote.as_str()))
                     .await
                     .ok()
                     .map(naive_to_system_time)
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 Ok(Attr::new(FileKind::File, size as u64, mtime))
             }
-            Err(_) => match lease.get().cwd(remote.as_str()).await {
+            Err(e @ FtpError::ConnectionError(_)) => Err(map_ftp_path_error(e, path)),
+            Err(_) => match self.pool.reply(REPLY_WAIT, lease.get().cwd(remote.as_str())).await {
                 Ok(()) => Ok(Attr::dir()),
                 Err(e) => Err(map_ftp_path_error(e, path)),
             },
         }
     }
 
-    async fn exists(&self, path: &RPath) -> bool {
-        self.stat_path(path).await.is_ok()
+    /// "No answer" is not "no": `create` empties whatever is at a path this
+    /// calls free, so a connection that went at this moment has to be an error.
+    async fn exists(&self, path: &RPath) -> Result<bool> {
+        match self.stat_path(path).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_retryable() => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Replaces a file's contents with `data`. The only way FTP offers to make
@@ -535,22 +614,20 @@ impl<T: Transport> FtpBackend<T> {
     async fn rewrite(&self, path: &RPath, data: &[u8]) -> Result<()> {
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        let mut stream = lease
-            .get()
-            .put_with_stream(remote.as_str())
+        let mut stream = self
+            .pool
+            .reply(REPLY_WAIT, lease.get().put_with_stream(remote.as_str()))
             .await
             .map_err(|e| map_ftp_path_error(e, path))?;
-        let write = async {
-            stream.write_all(data).await?;
-            stream.flush().await
-        }
-        .await;
-        if let Err(e) = write {
-            let _ = stream.finish().await;
+        if let Err(e) = send_all(&mut &data[..], &mut stream).await {
+            drop(stream);
             lease.discard();
-            return Err(Error::Io(e));
+            return Err(e);
         }
-        stream.finish().await.map_err(|e| map_ftp_path_error(e, path))
+        self.pool
+            .reply(REPLY_WAIT, stream.finish())
+            .await
+            .map_err(|e| map_ftp_path_error(e, path))
     }
 
     /// Ends whatever download an open file is holding.
@@ -563,7 +640,7 @@ impl<T: Transport> FtpBackend<T> {
             return Ok(());
         };
         if eof {
-            if stream.finish().await.is_err() {
+            if self.pool.reply(REPLY_WAIT, stream.finish()).await.is_err() {
                 lease.discard();
             }
         } else {
@@ -571,6 +648,85 @@ impl<T: Transport> FtpBackend<T> {
             lease.discard();
         }
         Ok(())
+    }
+
+    /// Reads from the download an open file is holding, starting one first if
+    /// there is none at this position.
+    async fn read_on(
+        &self,
+        file: &OpenFile<T>,
+        guard: &mut Option<Transfer<T>>,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>> {
+        // A read that continues where the last one stopped rides the open
+        // transfer; anything else has to restart it.
+        let continues = matches!(&*guard, Some(Transfer { pos, .. }) if *pos == offset);
+        if !continues {
+            let previous = guard.take();
+            self.end_transfer(previous).await?;
+
+            let remote = self.remote(&file.path);
+            let mut lease = self.pool.lease().await?;
+            if offset > 0 {
+                self.pool
+                    .reply(REPLY_WAIT, lease.get().resume_transfer(offset as usize))
+                    .await
+                    .map_err(map_ftp_error)?;
+            }
+            let retr = lease.get().retr_as_stream(remote.as_str());
+            match self.pool.reply(REPLY_WAIT, retr).await {
+                Ok(stream) => {
+                    *guard = Some(Transfer {
+                        lease,
+                        stream,
+                        pos: offset,
+                        eof: false,
+                    })
+                }
+                Err(e) => {
+                    lease.discard();
+                    // Reading at or past the end is normal; servers answer it
+                    // with 550 because the range is empty.
+                    if offset > 0 && is_status(&e, Status::FileUnavailable) {
+                        return Ok(Vec::new());
+                    }
+                    return Err(map_ftp_path_error(e, &file.path));
+                }
+            }
+        }
+
+        let Some(Transfer { stream, pos, eof, .. }) = guard.as_mut() else {
+            unreachable!("a download was just installed");
+        };
+        if *eof {
+            return Ok(Vec::new());
+        }
+
+        let mut buf = vec![0u8; len as usize];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match moving(stream.read(&mut buf[filled..])).await {
+                Ok(0) => {
+                    *eof = true;
+                    break;
+                }
+                Ok(n) => filled += n,
+                Err(e) => {
+                    let broken = guard.take();
+                    // The data connection died mid-file: the control connection
+                    // is no longer trustworthy either.
+                    if let Some(Transfer { lease, stream, .. }) = broken {
+                        drop(stream);
+                        lease.discard();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        buf.truncate(filled);
+        *pos += filled as u64;
+        Ok(buf)
     }
 
     /// The staging file for an open handle, created (and filled from the
@@ -618,7 +774,8 @@ impl<T: Transport> FtpBackend<T> {
     async fn download_into(&self, path: &RPath, into: &mut tokio::fs::File) -> Result<u64> {
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        let mut stream = match lease.get().retr_as_stream(remote.as_str()).await {
+        let retr = lease.get().retr_as_stream(remote.as_str());
+        let mut stream = match self.pool.reply(REPLY_WAIT, retr).await {
             Ok(stream) => stream,
             // Nothing there yet (another client removed it, or the create is
             // still only ours): an empty staging file is the right start.
@@ -628,10 +785,10 @@ impl<T: Transport> FtpBackend<T> {
                 return Err(map_ftp_path_error(e, path));
             }
         };
-        let copied = tokio::io::copy(&mut stream, into).await;
+        let copied = send_all(&mut stream, into).await;
         match copied {
             Ok(n) => {
-                if stream.finish().await.is_err() {
+                if self.pool.reply(REPLY_WAIT, stream.finish()).await.is_err() {
                     lease.discard();
                 }
                 into.flush().await.map_err(Error::Io)?;
@@ -640,7 +797,7 @@ impl<T: Transport> FtpBackend<T> {
             Err(e) => {
                 drop(stream);
                 lease.discard();
-                Err(Error::Io(e))
+                Err(e)
             }
         }
     }
@@ -653,6 +810,19 @@ impl<T: Transport> FtpBackend<T> {
         if !staged.dirty {
             return Ok(());
         }
+        match self.upload_once(path, staged).await {
+            // The connection went while the file was on its way. The file is
+            // still here in full, and this may be its last chance to get there
+            // (a close removes the staging copy), so it is sent again.
+            Err(Error::Offline(why)) => {
+                tracing::info!(%path, %why, "올리는 도중 연결이 끊겨 처음부터 다시 올립니다");
+                self.upload_once(path, staged).await
+            }
+            done => done,
+        }
+    }
+
+    async fn upload_once(&self, path: &RPath, staged: &mut Staged) -> Result<()> {
         staged.file.flush().await.map_err(Error::Io)?;
         staged
             .file
@@ -662,19 +832,18 @@ impl<T: Transport> FtpBackend<T> {
 
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        let mut stream = lease
-            .get()
-            .put_with_stream(remote.as_str())
+        let mut stream = self
+            .pool
+            .reply(REPLY_WAIT, lease.get().put_with_stream(remote.as_str()))
             .await
             .map_err(|e| map_ftp_path_error(e, path))?;
-        let copied = tokio::io::copy(&mut staged.file, &mut stream).await;
-        if let Err(e) = copied {
-            let _ = stream.finish().await;
+        if let Err(e) = send_all(&mut staged.file, &mut stream).await {
+            drop(stream);
             lease.discard();
-            return Err(Error::Io(e));
+            return Err(e);
         }
-        stream
-            .finish()
+        self.pool
+            .reply(REPLY_WAIT, stream.finish())
             .await
             .map_err(|e| map_ftp_path_error(e, path))?;
         staged.dirty = false;
@@ -716,11 +885,10 @@ impl<T: Transport> Backend for FtpBackend<T> {
         let mut lease = self.pool.lease().await?;
         let root = self.remote(&RPath::root());
         if root != "/" {
-            lease
-                .get()
-                .cwd(root.as_str())
+            self.pool
+                .reply(REPLY_WAIT, lease.get().cwd(root.as_str()))
                 .await
-                .map_err(|e| map_ftp_error(e))?;
+                .map_err(map_ftp_error)?;
         }
         self.connected.store(true, Ordering::SeqCst);
         tracing::info!(target = %self.target().url(), "FTP 연결됨");
@@ -746,7 +914,7 @@ impl<T: Transport> Backend for FtpBackend<T> {
         }
         let idle: Vec<Stream<T>> = self.pool.idle.lock().drain(..).collect();
         for mut stream in idle {
-            let _ = stream.quit().await;
+            let _ = tokio::time::timeout(NOOP_WAIT, stream.quit()).await;
         }
         Ok(())
     }
@@ -777,7 +945,7 @@ impl<T: Transport> Backend for FtpBackend<T> {
         // FTP has no exclusive create: STOR overwrites without a word. The
         // check keeps O_EXCL and FILE_CREATE honest for everything except a
         // simultaneous create from another client.
-        if self.exists(path).await {
+        if self.exists(path).await? {
             return Err(Error::AlreadyExists(path.as_str().to_string()));
         }
         self.rewrite(path, &[]).await?;
@@ -807,76 +975,16 @@ impl<T: Transport> Backend for FtpBackend<T> {
             }
         }
 
-        let mut guard = file.transfer.lock().await;
-
-        // A read that continues where the last one stopped rides the open
-        // transfer; anything else has to restart it.
-        let continues = matches!(&*guard, Some(Transfer { pos, .. }) if *pos == offset);
-        if !continues {
-            let previous = guard.take();
-            self.end_transfer(previous).await?;
-
-            let remote = self.remote(&file.path);
-            let mut lease = self.pool.lease().await?;
-            if offset > 0 {
-                lease
-                    .get()
-                    .resume_transfer(offset as usize)
-                    .await
-                    .map_err(map_ftp_error)?;
+        let mut transfer = file.transfer.lock().await;
+        match self.read_on(&file, &mut transfer, offset, len).await {
+            // The connection went in the middle of the file. A read says where
+            // it starts, so it can start there again on a new one.
+            Err(Error::Offline(why)) => {
+                tracing::info!(path = %file.path, %why, "읽는 도중 연결이 끊겨 이어서 다시 읽습니다");
+                self.read_on(&file, &mut transfer, offset, len).await
             }
-            match lease.get().retr_as_stream(remote.as_str()).await {
-                Ok(stream) => {
-                    *guard = Some(Transfer {
-                        lease,
-                        stream,
-                        pos: offset,
-                        eof: false,
-                    })
-                }
-                Err(e) => {
-                    lease.discard();
-                    // Reading at or past the end is normal; servers answer it
-                    // with 550 because the range is empty.
-                    if offset > 0 && is_status(&e, Status::FileUnavailable) {
-                        return Ok(Vec::new());
-                    }
-                    return Err(map_ftp_path_error(e, &file.path));
-                }
-            }
+            done => done,
         }
-
-        let Some(Transfer { stream, pos, eof, .. }) = guard.as_mut() else {
-            unreachable!("a download was just installed");
-        };
-        if *eof {
-            return Ok(Vec::new());
-        }
-
-        let mut buf = vec![0u8; len as usize];
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            match stream.read(&mut buf[filled..]).await {
-                Ok(0) => {
-                    *eof = true;
-                    break;
-                }
-                Ok(n) => filled += n,
-                Err(e) => {
-                    let broken = guard.take();
-                    // The data connection died mid-file: the control connection
-                    // is no longer trustworthy either.
-                    if let Some(Transfer { lease, stream, .. }) = broken {
-                        drop(stream);
-                        lease.discard();
-                    }
-                    return Err(Error::Io(e));
-                }
-            }
-        }
-        buf.truncate(filled);
-        *pos += filled as u64;
-        Ok(buf)
     }
 
     async fn write_at(&self, f: BFile, offset: u64, data: &[u8]) -> Result<u32> {
@@ -965,15 +1073,21 @@ impl<T: Transport> Backend for FtpBackend<T> {
             let pad = vec![0u8; (len - current) as usize];
             let remote = self.remote(path);
             let mut lease = self.pool.lease().await?;
-            let mut stream = lease
-                .get()
-                .append_with_stream(remote.as_str())
+            let mut stream = self
+                .pool
+                .reply(REPLY_WAIT, lease.get().append_with_stream(remote.as_str()))
                 .await
                 .map_err(|e| map_ftp_path_error(e, path))?;
-            let written = stream.write_all(&pad).await;
-            let finished = stream.finish().await;
-            written.map_err(Error::Io)?;
-            return finished.map_err(|e| map_ftp_path_error(e, path));
+            if let Err(e) = send_all(&mut &pad[..], &mut stream).await {
+                drop(stream);
+                lease.discard();
+                return Err(e);
+            }
+            return self
+                .pool
+                .reply(REPLY_WAIT, stream.finish())
+                .await
+                .map_err(|e| map_ftp_path_error(e, path));
         }
         if current > MAX_TRUNCATE_REWRITE {
             return Err(Error::unsupported(format!(
@@ -983,18 +1097,20 @@ impl<T: Transport> Backend for FtpBackend<T> {
         // Shrinking: read the part that survives, write it back.
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        let mut stream = lease
-            .get()
-            .retr_as_stream(remote.as_str())
+        let mut stream = self
+            .pool
+            .reply(REPLY_WAIT, lease.get().retr_as_stream(remote.as_str()))
             .await
             .map_err(|e| map_ftp_path_error(e, path))?;
-        let mut head = vec![0u8; len as usize];
-        let read = stream.read_exact(&mut head).await;
+        let mut head = Vec::with_capacity(len as usize);
+        let read = send_all(&mut (&mut stream).take(len), &mut head).await;
         // The transfer is deliberately abandoned part-way, so the connection
         // goes with it.
         drop(stream);
         lease.discard();
-        read.map_err(Error::Io)?;
+        if read? < len {
+            return Err(Error::Backend(format!("{path}: 파일이 자르는 도중에 짧아졌습니다")));
+        }
         self.rewrite(path, &head).await
     }
 
@@ -1010,10 +1126,8 @@ impl<T: Transport> Backend for FtpBackend<T> {
         };
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        let result = lease
-            .get()
-            .custom_command(format!("MFMT {stamp} {remote}"), &[Status::File])
-            .await;
+        let mfmt = lease.get().custom_command(format!("MFMT {stamp} {remote}"), &[Status::File]);
+        let result = self.pool.reply(REPLY_WAIT, mfmt).await;
         if let Err(e) = result {
             if is_unimplemented(&e) {
                 // A server without MFMT cannot keep timestamps. Failing here
@@ -1030,9 +1144,8 @@ impl<T: Transport> Backend for FtpBackend<T> {
     async fn mkdir(&self, path: &RPath) -> Result<()> {
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        lease
-            .get()
-            .mkdir(remote.as_str())
+        self.pool
+            .reply(REPLY_WAIT, lease.get().mkdir(remote.as_str()))
             .await
             .map_err(|e| map_ftp_path_error(e, path))
     }
@@ -1040,9 +1153,8 @@ impl<T: Transport> Backend for FtpBackend<T> {
     async fn unlink(&self, path: &RPath) -> Result<()> {
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        lease
-            .get()
-            .rm(remote.as_str())
+        self.pool
+            .reply(REPLY_WAIT, lease.get().rm(remote.as_str()))
             .await
             .map_err(|e| map_ftp_path_error(e, path))
     }
@@ -1050,15 +1162,14 @@ impl<T: Transport> Backend for FtpBackend<T> {
     async fn rmdir(&self, path: &RPath) -> Result<()> {
         let remote = self.remote(path);
         let mut lease = self.pool.lease().await?;
-        lease
-            .get()
-            .rmdir(remote.as_str())
+        self.pool
+            .reply(REPLY_WAIT, lease.get().rmdir(remote.as_str()))
             .await
             .map_err(|e| map_ftp_path_error(e, path))
     }
 
     async fn rename(&self, from: &RPath, to: &RPath, replace: bool) -> Result<()> {
-        if self.exists(to).await {
+        if self.exists(to).await? {
             if !replace {
                 return Err(Error::AlreadyExists(to.as_str().to_string()));
             }
@@ -1073,9 +1184,8 @@ impl<T: Transport> Backend for FtpBackend<T> {
         }
         let (src, dst) = (self.remote(from), self.remote(to));
         let mut lease = self.pool.lease().await?;
-        lease
-            .get()
-            .rename(src.as_str(), dst.as_str())
+        self.pool
+            .reply(REPLY_WAIT, lease.get().rename(src.as_str(), dst.as_str()))
             .await
             .map_err(|e| map_ftp_path_error(e, from))
     }
@@ -1088,6 +1198,39 @@ impl<T: Transport> Backend for FtpBackend<T> {
             total_files: 0,
             free_files: 0,
         })
+    }
+}
+
+/// One step of a transfer: whatever moves the next bytes. It either happens
+/// within [`STALL_WAIT`] or the connection is gone, and so it is if it fails.
+async fn moving<R>(step: impl std::future::Future<Output = std::io::Result<R>>) -> Result<R> {
+    match tokio::time::timeout(STALL_WAIT, step).await {
+        Ok(Ok(done)) => Ok(done),
+        // The local end, where a file is staged: nothing to do with the server.
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::StorageFull => Err(Error::Io(e)),
+        Ok(Err(e)) => Err(Error::Offline(format!("전송이 끊겼습니다: {e}"))),
+        Err(_) => Err(Error::Offline(format!(
+            "전송이 {}초 동안 멈춰 있었습니다",
+            STALL_WAIT.as_secs()
+        ))),
+    }
+}
+
+/// `tokio::io::copy` that notices when nothing moves any more.
+async fn send_all(
+    from: &mut (impl tokio::io::AsyncRead + Unpin),
+    to: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> Result<u64> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = moving(from.read(&mut buf)).await?;
+        if n == 0 {
+            moving(to.flush()).await?;
+            return Ok(total);
+        }
+        moving(to.write_all(&buf[..n])).await?;
+        total += n as u64;
     }
 }
 

@@ -5,6 +5,7 @@
 //! back without the user having to re-add anything.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,35 @@ use crate::error::{Error, Result};
 use crate::mount::{self, MountProvider, MountSession, MountSpec, MountTarget};
 use crate::path::RPath;
 use crate::vfs::{Vfs, VfsOptions, VfsStats};
+
+/// How long the watchdog and a mount attempt wait for one answer from a backend.
+///
+/// Backends keep their own, shorter deadlines - the longest is SMB, where a
+/// reconnect may queue behind another one and take a good three minutes. This
+/// is for the one that fails to: whatever keeps a drive alive is a loop that
+/// asks again, and a single call that never returns ends it without a word.
+const BACKEND_PATIENCE: Duration = Duration::from_secs(240);
+
+/// How soon a remote that is away is tried again, at first and at most. Kept
+/// short: an attempt on a server that is not there costs one TCP connect, and
+/// this is how long a drive stays away after its server is back.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_AT_MOST: Duration = Duration::from_secs(10);
+
+/// Runs one backend call, giving up on it after `limit`. Giving up drops the
+/// call, and with it every lock it holds, so the next one starts clean.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    call: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(Error::Timeout(format!(
+            "{what} did not finish in {} s",
+            limit.as_secs()
+        )))
+    })
+}
 
 /// Builds a backend from configuration. Implemented by the daemon, which is the
 /// only component that knows which backend crates are linked in.
@@ -96,6 +126,7 @@ pub struct MountManager {
     remotes: Mutex<HashMap<String, Remote>>,
     order: Mutex<Vec<String>>,
     probe_interval: Duration,
+    backend_patience: Duration,
     mount_root: std::path::PathBuf,
     sudo_mount: bool,
 }
@@ -120,6 +151,7 @@ impl MountManager {
             remotes: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             probe_interval: Duration::from_secs(config.general.probe_secs.max(5)),
+            backend_patience: BACKEND_PATIENCE,
             mount_root,
             sudo_mount: config.general.sudo_mount,
         });
@@ -285,11 +317,13 @@ impl MountManager {
         cfg: &RemoteConfig,
     ) -> Result<(String, &'static str, Box<dyn MountSession>, Arc<Vfs>)> {
         let backend = self.factory.build(cfg)?;
-        backend.connect().await?;
+        within(self.backend_patience, "connect", backend.connect()).await?;
         // Fail early and with a clear message rather than mounting an empty drive.
         // A network failure keeps its kind, so whoever retries mounts (the
         // automount, the watchdog) can tell it from a share that is wrong.
-        backend.stat(&RPath::root()).await.map_err(|e| {
+        let root = RPath::root();
+        let probe = within(self.backend_patience, "stat", backend.stat(&root));
+        probe.await.map_err(|e| {
             if e.is_retryable() {
                 e
             } else {
@@ -487,17 +521,20 @@ impl MountManager {
 
     /// Probes the remote periodically. A network filesystem that silently hangs is
     /// worse than one that reports itself offline, so the state is published and
-    /// reconnects are attempted with backoff.
+    /// the remote is reconnected - at once, and then every few seconds for as
+    /// long as it is away.
     fn spawn_watchdog(self: &Arc<Self>, id: &str, mountpoint: &str) {
         let weak: Weak<MountManager> = Arc::downgrade(self);
         let owner_id = id.to_string();
         let id = owner_id.clone();
         let mountpoint = mountpoint.to_string();
         let interval = self.probe_interval;
+        let patience = self.backend_patience;
         let handle = self.rt.spawn(async move {
-            let mut backoff = Duration::from_secs(1);
+            // Set while the remote is away: how long until it is tried again.
+            let mut retry: Option<Duration> = None;
             loop {
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(retry.unwrap_or(interval)).await;
                 let Some(mgr) = weak.upgrade() else { return };
                 let Some(vfs) = mgr.vfs_of(&id) else { return };
 
@@ -519,44 +556,57 @@ impl MountManager {
                     return;
                 }
 
-                match vfs.backend().stat(&RPath::root()).await {
+                let offline = |e: &Error| {
+                    mgr.set_state(
+                        &id,
+                        MountState::Offline {
+                            mountpoint: mountpoint.clone(),
+                            reason: e.to_string(),
+                        },
+                    )
+                };
+                let root = RPath::root();
+                let backend = vfs.backend();
+                let mut answer = within(patience, "stat", backend.stat(&root)).await;
+                if let Err(e) = &answer {
+                    if retry.is_none() {
+                        tracing::warn!(remote = %id, error = %e, "probe failed; reconnecting");
+                    }
+                    offline(e);
+                    // What disconnecting and connecting by hand does, without
+                    // the hand: a new session, asked at once whether it works.
+                    // (Up to 0.3.6 the question waited for the next round, and
+                    // a drive that was connected again went on being shown as
+                    // disconnected for a minute on average, up to five.)
+                    answer = match within(patience, "connect", backend.connect()).await {
+                        Ok(()) => within(patience, "stat", backend.stat(&root)).await,
+                        Err(e) => Err(e),
+                    };
+                }
+                match answer {
                     Ok(_) => {
-                        backoff = Duration::from_secs(1);
-                        let mut remotes = mgr.remotes.lock();
-                        if let Some(r) = remotes.get_mut(&id) {
-                            if let MountState::Offline { .. } = r.state {
-                                tracing::info!(remote = %id, "remote is back");
-                                r.state = MountState::Mounted {
+                        let was_offline = matches!(
+                            mgr.remotes.lock().get(&id).map(|r| &r.state),
+                            Some(MountState::Offline { .. })
+                        );
+                        if was_offline {
+                            vfs.invalidate_all();
+                            mgr.set_state(
+                                &id,
+                                MountState::Mounted {
                                     mountpoint: mountpoint.clone(),
-                                    provider: r
-                                        .session
-                                        .as_ref()
-                                        .map(|_| "reconnected".to_string())
-                                        .unwrap_or_default(),
-                                };
-                                drop(remotes);
-                                vfs.invalidate_all();
-                            }
+                                    provider: "reconnected".to_string(),
+                                },
+                            );
+                            tracing::info!(remote = %id, "remote is back");
                         }
+                        retry = None;
                     }
                     Err(e) => {
-                        tracing::warn!(remote = %id, error = %e, "probe failed; reconnecting");
-                        {
-                            let mut remotes = mgr.remotes.lock();
-                            if let Some(r) = remotes.get_mut(&id) {
-                                r.state = MountState::Offline {
-                                    mountpoint: mountpoint.clone(),
-                                    reason: e.to_string(),
-                                };
-                            }
-                        }
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(60));
-                        if let Err(e) = vfs.backend().connect().await {
-                            tracing::warn!(remote = %id, error = %e, "reconnect failed");
-                        } else {
-                            vfs.invalidate_all();
-                        }
+                        offline(&e);
+                        let wait = retry.map_or(RETRY_FIRST, |last| (last * 2).min(RETRY_AT_MOST));
+                        tracing::warn!(remote = %id, error = %e, again_in_s = wait.as_secs(), "reconnect failed");
+                        retry = Some(wait);
                     }
                 }
             }
@@ -1021,6 +1071,142 @@ mod tests {
             "a refused drive is left alone: {:?}",
             refused.status()[0].state
         );
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A remote whose answers can be made to never come, as a bug in a backend
+    /// or a server that holds a connection open and says nothing would.
+    struct Mute {
+        inner: crate::backends::mem::MemBackend,
+        mute: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Mute {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn caps(&self) -> crate::types::Caps {
+            self.inner.caps()
+        }
+        async fn connect(&self) -> Result<()> {
+            self.inner.connect().await
+        }
+        async fn disconnect(&self) -> Result<()> {
+            self.inner.disconnect().await
+        }
+        async fn stat(&self, p: &RPath) -> Result<crate::types::Attr> {
+            if self.mute.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.stat(p).await
+        }
+        async fn readdir(&self, p: &RPath) -> Result<Vec<crate::types::DirEntry>> {
+            self.inner.readdir(p).await
+        }
+        async fn open(&self, p: &RPath, o: crate::types::OpenOpts) -> Result<crate::BFile> {
+            self.inner.open(p, o).await
+        }
+        async fn create(&self, p: &RPath) -> Result<crate::BFile> {
+            self.inner.create(p).await
+        }
+        async fn read_at(&self, f: crate::BFile, off: u64, len: u32) -> Result<Vec<u8>> {
+            self.inner.read_at(f, off, len).await
+        }
+        async fn write_at(&self, f: crate::BFile, off: u64, data: &[u8]) -> Result<u32> {
+            self.inner.write_at(f, off, data).await
+        }
+        async fn flush(&self, f: crate::BFile) -> Result<()> {
+            self.inner.flush(f).await
+        }
+        async fn close(&self, f: crate::BFile) -> Result<()> {
+            self.inner.close(f).await
+        }
+        async fn set_len(&self, p: &RPath, f: Option<crate::BFile>, len: u64) -> Result<()> {
+            self.inner.set_len(p, f, len).await
+        }
+        async fn set_attr(
+            &self,
+            p: &RPath,
+            f: Option<crate::BFile>,
+            attr: &crate::types::SetAttr,
+        ) -> Result<()> {
+            self.inner.set_attr(p, f, attr).await
+        }
+        async fn mkdir(&self, p: &RPath) -> Result<()> {
+            self.inner.mkdir(p).await
+        }
+        async fn unlink(&self, p: &RPath) -> Result<()> {
+            self.inner.unlink(p).await
+        }
+        async fn rmdir(&self, p: &RPath) -> Result<()> {
+            self.inner.rmdir(p).await
+        }
+        async fn rename(&self, from: &RPath, to: &RPath, replace: bool) -> Result<()> {
+            self.inner.rename(from, to, replace).await
+        }
+        async fn statfs(&self) -> Result<crate::types::FsStat> {
+            self.inner.statfs().await
+        }
+    }
+
+    struct MuteFactory(Arc<AtomicBool>);
+    impl BackendFactory for MuteFactory {
+        fn build(&self, _cfg: &RemoteConfig) -> Result<Arc<dyn Backend>> {
+            Ok(Arc::new(Mute {
+                inner: crate::backends::mem::fixture("m"),
+                mute: self.0.clone(),
+            }))
+        }
+    }
+
+    /// One probe that never came back used to be the last one (2027-01-01: 21
+    /// hours offline on a NAS that was up). The watchdog has to report the
+    /// drive offline, keep asking, and notice when it is back - with nobody
+    /// disconnecting and reconnecting it by hand.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_that_never_returns_does_not_end_the_watchdog() {
+        let mute = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn MountProvider> = Arc::new(Fragile {
+            alive: Arc::new(AtomicBool::new(true)),
+            mounts: Arc::new(AtomicUsize::new(0)),
+        });
+        let dir = std::env::temp_dir().join(format!("mydrives-mute-{}", std::process::id()));
+        let mut config = automount_config(&dir);
+        config.general.probe_secs = 5;
+        let mut mgr = MountManager::new(
+            tokio::runtime::Handle::current(),
+            vec![provider],
+            Arc::new(MuteFactory(mute.clone())),
+            &config,
+        );
+        Arc::get_mut(&mut mgr).expect("not shared yet").backend_patience = Duration::from_secs(1);
+        mgr.mount("m").await.expect("mount");
+
+        let wait_for = |want_offline: bool| {
+            let mgr = mgr.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let state = mgr.status()[0].state.clone();
+                    if matches!(state, MountState::Offline { .. }) == want_offline {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "still {state:?}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        mute.store(true, Ordering::SeqCst);
+        wait_for(true).await;
+        mute.store(false, Ordering::SeqCst);
+        wait_for(false).await;
+        assert!(matches!(mgr.status()[0].state, MountState::Mounted { .. }));
+
+        mgr.unmount("m").await.unwrap();
         let _ = std::fs::remove_dir(&dir);
     }
 }

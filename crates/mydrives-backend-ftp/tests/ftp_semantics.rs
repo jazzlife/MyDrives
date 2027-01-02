@@ -405,3 +405,87 @@ fn port_of(backend: &Arc<dyn Backend>) -> u16 {
         .and_then(|p| p.parse().ok())
         .expect("the description ends in the port")
 }
+
+/// The test server, with its control port behind a proxy that can make the
+/// connections there are go silent, as they do after a sleep, on another Wi-Fi
+/// or when a router forgets them. New connections work.
+async fn server_behind_a_line() -> (Server, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let direct = server().await;
+    let control: u16 = direct.backend.describe().rsplit(':').next().unwrap().parse().expect("port");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (made, silent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (count, limit) = (made.clone(), silent.clone());
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let number = count.fetch_add(1, Ordering::SeqCst) + 1;
+            let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", control)).await else { return };
+            let (from_client, to_client) = client.into_split();
+            let (from_server, to_server) = server.into_split();
+            for (mut from, mut to) in [(from_client, to_server), (from_server, to_client)] {
+                let limit = limit.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut buf).await {
+                        if limit.load(Ordering::SeqCst) < number && to.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let backend = mydrives_backend_ftp::backend(
+        "line".into(),
+        FtpTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "anonymous".into(),
+            password: "test@example.com".into(),
+            security: FtpSecurity::Plain,
+            ..Default::default()
+        },
+    );
+    backend.connect().await.expect("connect through the line");
+    (Server { _dir: direct._dir, backend }, made, silent)
+}
+
+/// The pooled connections died and nobody said so. The next request has to get
+/// a new one instead of waiting on the old ones for good.
+#[tokio::test]
+async fn connections_that_died_silently_are_replaced() {
+    let (s, made, silent) = server_behind_a_line().await;
+    let root = RPath::root();
+    // Several at once, so that several connections lie in the pool.
+    let (a, b, c) = tokio::join!(s.backend.readdir(&root), s.backend.readdir(&root), s.backend.readdir(&root));
+    a.and(b).and(c).expect("list");
+    silent.store(made.load(Ordering::SeqCst), Ordering::SeqCst);
+
+    let listed = tokio::time::timeout(Duration::from_secs(20), s.backend.readdir(&root)).await;
+    listed.expect("the request went on waiting for a dead connection").expect("list");
+}
+
+/// What the watchdog asks has to reach the server, or a drive whose server is
+/// gone is shown as connected and never reconnected.
+#[tokio::test]
+async fn the_probe_notices_that_the_server_is_gone() {
+    let (port, _) = port_block();
+    let gone = mydrives_backend_ftp::backend(
+        "gone".into(),
+        FtpTarget {
+            host: "127.0.0.1".into(),
+            port,
+            security: FtpSecurity::Plain,
+            ..Default::default()
+        },
+    );
+    let err = gone.stat(&RPath::root()).await.expect_err("there is no server");
+    assert!(err.is_retryable(), "{err}");
+    // And "cannot tell" must not pass for "there is no such file": creating it
+    // would empty the one that is there.
+    let err = gone.create(&RPath::new("/a.txt")).await.expect_err("there is no server");
+    assert!(err.is_retryable(), "{err}");
+}

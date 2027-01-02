@@ -464,3 +464,196 @@ async fn a_session_setup_that_goes_unanswered_is_retried_on_a_new_connection() {
     backend.stat(&RPath::root()).await.expect("the session works");
     backend.disconnect().await.unwrap();
 }
+
+/// A proxy in front of the real server that can take away what a network takes
+/// away: the connections that are open, without touching the server.
+struct Line {
+    port: u16,
+    /// Connections up to this number are cut off.
+    closed: tokio::sync::watch::Sender<usize>,
+    /// Connections up to this number go on existing and carry nothing.
+    silent: Arc<std::sync::atomic::AtomicUsize>,
+    /// Nothing passes on any connection until this is false again.
+    frozen: tokio::sync::watch::Sender<bool>,
+    /// Connections that carried anything.
+    used: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Line {
+    async fn to(upstream: String) -> Line {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let line = Line {
+            port: listener.local_addr().unwrap().port(),
+            closed: tokio::sync::watch::Sender::new(0),
+            silent: Arc::new(AtomicUsize::new(0)),
+            frozen: tokio::sync::watch::Sender::new(false),
+            used: Arc::new(AtomicUsize::new(0)),
+        };
+        let (closed, silent) = (line.closed.subscribe(), line.silent.clone());
+        let (frozen, used) = (line.frozen.subscribe(), line.used.clone());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let upstream = upstream.clone();
+                let (mut closed, silent) = (closed.clone(), silent.clone());
+                let (frozen, used) = (frozen.clone(), used.clone());
+                tokio::spawn(async move {
+                    // A reachability check connects and sends nothing; it is
+                    // not counted.
+                    let mut first = vec![0u8; 65536];
+                    let Ok(n @ 1..) = client.read(&mut first).await else { return };
+                    let number = used.fetch_add(1, Ordering::SeqCst) + 1;
+                    let Ok(server) = tokio::net::TcpStream::connect(upstream).await else { return };
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_server, mut to_server) = server.into_split();
+                    let (mut thaw_up, mut thaw_down) = (frozen.clone(), frozen);
+                    let (silent_up, silent_down) = (silent.clone(), silent);
+                    let up = async move {
+                        let mut buf = first;
+                        let mut n = n;
+                        while n > 0 {
+                            let _ = thaw_up.wait_for(|f| !f).await;
+                            if silent_up.load(Ordering::SeqCst) < number
+                                && to_server.write_all(&buf[..n]).await.is_err()
+                            {
+                                break;
+                            }
+                            n = from_client.read(&mut buf).await.unwrap_or(0);
+                        }
+                    };
+                    let down = async move {
+                        let mut buf = vec![0u8; 65536];
+                        while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+                            let _ = thaw_down.wait_for(|f| !f).await;
+                            if silent_down.load(Ordering::SeqCst) < number
+                                && to_client.write_all(&buf[..n]).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = up => {}
+                        _ = down => {}
+                        _ = closed.wait_for(|c| *c >= number) => {}
+                    }
+                });
+            }
+        });
+        line
+    }
+
+    fn connections(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn close_open_connections(&self) {
+        self.closed.send_replace(self.connections());
+    }
+    fn silence_open_connections(&self) {
+        self.silent.store(self.connections(), std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The server notices that the silent connections are gone, and lets go of
+    /// the files they had open. Until then a file deleted elsewhere stays.
+    fn server_gives_up_silent_connections(&self) {
+        self.closed.send_replace(self.silent.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+/// [`setup`], with a [`Line`] in between.
+async fn setup_on_a_line(name: &str) -> Option<(Arc<SmbBackend>, RPath, Line)> {
+    let real = target()?;
+    let line = Line::to(format!("{}:{}", real.host, real.port)).await;
+    let target = SmbTarget { host: "127.0.0.1".into(), port: line.port, ..real };
+    let backend = Arc::new(SmbBackend::new("live", target));
+    backend.connect().await.expect("connect");
+    let dir = RPath::new(&format!("/mydrives-test-{name}"));
+    let _ = cleanup(&backend, &dir).await;
+    backend.mkdir(&dir).await.expect("mkdir scratch");
+    Some((backend, dir, line))
+}
+
+/// The server or a router closed the connection. Whatever is asked next has to
+/// work, on a new connection - up to 0.3.6 it failed with "Permission denied",
+/// and so did everything after it until the watchdog came round.
+#[tokio::test]
+async fn a_closed_connection_is_replaced_without_an_error() {
+    let Some((backend, dir, line)) = setup_on_a_line("closed").await else { return };
+    let path = dir.join("open.txt");
+    let file = backend.create(&path).await.expect("create");
+    backend.write_at(file, 0, b"before ").await.expect("write");
+
+    let cut = || async {
+        line.close_open_connections();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    };
+    // Requests that may be repeated, and ones that may not because they would
+    // fail the second time: none of them was sent, so all can start over.
+    cut().await;
+    backend.write_at(file, 7, b"after").await.expect("write to an open file");
+    cut().await;
+    backend.flush(file).await.expect("flush an open file");
+    cut().await;
+    assert_eq!(backend.read_at(file, 0, 64).await.expect("read an open file"), b"before after");
+    cut().await;
+    backend.readdir(&dir).await.expect("list");
+    cut().await;
+    backend.mkdir(&dir.join("sub")).await.expect("mkdir");
+    cut().await;
+    backend.rename(&dir.join("sub"), &dir.join("sub2"), false).await.expect("rename");
+    cut().await;
+    backend.rmdir(&dir.join("sub2")).await.expect("rmdir");
+
+    backend.close(file).await.expect("close");
+    cleanup(&backend, &dir).await.expect("cleanup");
+}
+
+/// The connection died without a word (sleep, another Wi-Fi, a router that
+/// forgot it) and the server is fine. Up to 0.3.6 that was taken for a NAS
+/// waking its disks: 90 s of waiting, then errors.
+#[tokio::test]
+async fn a_connection_that_died_silently_is_replaced_without_an_error() {
+    let Some((backend, dir, line)) = setup_on_a_line("silent").await else { return };
+    let path = dir.join("open.txt");
+    let file = backend.create(&path).await.expect("create");
+    backend.write_at(file, 0, b"before ").await.expect("write");
+
+    line.silence_open_connections();
+    let started = std::time::Instant::now();
+    let (listed, written) = tokio::join!(
+        backend.readdir(&dir),
+        backend.write_at(file, 7, b"after"),
+    );
+    let took = started.elapsed();
+    assert_eq!(listed.expect("list").len(), 1);
+    written.expect("write to an open file");
+    assert!(took < std::time::Duration::from_secs(25), "took {took:?}");
+    assert_eq!(backend.read_at(file, 0, 64).await.expect("read"), b"before after");
+
+    line.server_gives_up_silent_connections();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    backend.close(file).await.expect("close");
+    cleanup(&backend, &dir).await.expect("cleanup");
+}
+
+/// The opposite case: the whole server stands still for a while and then
+/// answers what it was asked. Its session is not at fault and is kept.
+#[tokio::test]
+async fn a_server_that_stands_still_keeps_its_session() {
+    let Some((backend, dir, line)) = setup_on_a_line("frozen").await else { return };
+    let before = line.connections();
+    line.frozen.send_replace(true);
+    let thaw = async {
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+        line.frozen.send_replace(false);
+    };
+    let (listed, ()) = tokio::join!(backend.readdir(&dir), thaw);
+    assert!(listed.expect("list").is_empty());
+
+    let after = line.connections();
+    backend.stat(&dir).await.expect("stat");
+    assert_eq!(line.connections(), after, "no further connection is made");
+    assert!(after <= before + 1, "{before} -> {after}: one comparison at most");
+    cleanup(&backend, &dir).await.expect("cleanup");
+}
