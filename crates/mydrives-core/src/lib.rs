@@ -31,6 +31,7 @@ pub mod error;
 pub mod finder;
 pub mod fuse_t;
 pub mod inode;
+pub mod logfile;
 pub mod manager;
 pub mod mount;
 pub mod naming;

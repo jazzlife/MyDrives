@@ -97,15 +97,15 @@ fn main() -> anyhow::Result<()> {
     // when closed. Detached only when we are the console's sole owner (so
     // running `mydrivesd providers` in a terminal still prints normally), and
     // the log then goes to a file, since stdout no longer goes anywhere.
-    let detached_log = mydrives_core::console::detach_if_sole_owner("agent.log");
+    let log_file = mydrives_core::console::log_file("agent.log");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| cli.log.clone().into());
-    match detached_log {
+    match log_file {
         Some(file) => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(false)
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+            .with_writer(move || file.clone())
             .init(),
         None => tracing_subscriber::fmt()
             .with_env_filter(filter)

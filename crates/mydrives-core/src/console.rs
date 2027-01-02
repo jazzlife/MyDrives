@@ -6,19 +6,16 @@
 //! quits the program when closed. A console *inherited from a shell* is a
 //! different matter - the user is watching it - so it is left alone.
 //!
-//! Returns the log file to write to when the console was given up, because
-//! stdout no longer goes anywhere after that.
+//! After that stdout no longer goes anywhere, so the log goes to a file. On macOS
+//! there is no window to give up, but launchd sends the output to the same file.
+//! Either way the file is written through [`LogFile`], which keeps it small.
 
+use crate::logfile::LogFile;
 use std::path::PathBuf;
 
-/// Maximum size of a log file before it is started over, so a login loop
-/// cannot fill the disk. Only Windows writes one; elsewhere launchd and the
-/// terminal own the output.
+/// The log file to write to, if nobody is watching this process' output.
 #[cfg(windows)]
-const MAX_LOG_BYTES: u64 = 4 << 20;
-
-#[cfg(windows)]
-pub fn detach_if_sole_owner(log_name: &str) -> Option<std::fs::File> {
+pub fn log_file(log_name: &str) -> Option<LogFile> {
     // kernel32 is already linked by std, so this needs no new dependency.
     extern "system" {
         fn GetConsoleProcessList(lpdwProcessList: *mut u32, dwProcessCount: u32) -> u32;
@@ -32,38 +29,23 @@ pub fn detach_if_sole_owner(log_name: &str) -> Option<std::fs::File> {
     if count > 1 {
         return None;
     }
-    let file = open_log(log_name)?;
+    let file = LogFile::open(&log_path(log_name)).ok()?;
     if count == 1 {
         unsafe { FreeConsole() };
     }
     Some(file)
 }
 
+/// The log file to write to, if nobody is watching this process' output: then
+/// launchd sends it to that file (see [`crate::autostart`]). Output that goes
+/// anywhere else belongs to whoever sent it there.
 #[cfg(not(windows))]
-pub fn detach_if_sole_owner(log_name: &str) -> Option<std::fs::File> {
-    // launchd redirects the agent's output to a file of its own (see
-    // `crate::autostart`), and a terminal needs no special handling.
-    let _ = log_name;
-    None
-}
-
-#[cfg(windows)]
-fn open_log(log_name: &str) -> Option<std::fs::File> {
+pub fn log_file(log_name: &str) -> Option<LogFile> {
     let path = log_path(log_name);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if !crate::logfile::stdout_is(&path) {
+        return None;
     }
-    if std::fs::metadata(&path)
-        .map(|m| m.len() > MAX_LOG_BYTES)
-        .unwrap_or(false)
-    {
-        let _ = std::fs::remove_file(&path);
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok()
+    LogFile::open(&path).ok()
 }
 
 pub fn log_path(log_name: &str) -> PathBuf {

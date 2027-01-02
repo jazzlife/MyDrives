@@ -90,14 +90,14 @@ fn main() -> eframe::Result {
     // 트레이에서 띄우면(또는 디버그 빌드면) Windows가 이 프로세스에 콘솔 창을
     // 하나 붙여 줍니다. 창 옆에 검은 콘솔이 같이 뜨는 게 그것이라, 우리가
     // 그 콘솔의 유일한 주인일 때만 내려놓고 로그는 파일로 돌립니다.
-    let detached_log = mydrives_core::console::detach_if_sole_owner("ui.log");
+    let log_file = mydrives_core::console::log_file("ui.log");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info".into());
-    match detached_log {
+    match log_file {
         Some(file) => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+            .with_writer(move || file.clone())
             .init(),
         None => tracing_subscriber::fmt().with_env_filter(filter).init(),
     }
