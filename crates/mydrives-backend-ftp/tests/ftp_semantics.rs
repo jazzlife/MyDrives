@@ -32,9 +32,11 @@ fn port_block() -> (u16, RangeInclusive<u16>) {
     static NEXT: AtomicU16 = AtomicU16::new(0);
 
     let spread = (std::process::id() % 400) as u16 * BLOCK;
-    for attempt in 0..64u16 {
+    for _ in 0..64 {
+        // Whole blocks only: a retry that was shifted by one port took the
+        // control port of the next test's server, which then never came up.
         let index = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base = 20_000 + (spread + index.wrapping_mul(BLOCK) + attempt) % 40_000;
+        let base = 20_000 + (spread + index.wrapping_mul(BLOCK)) % 40_000;
         if (base..base + BLOCK).all(|p| TcpListener::bind(("127.0.0.1", p)).is_ok()) {
             return (base, base + 1..=base + BLOCK - 1);
         }
@@ -61,7 +63,9 @@ async fn server() -> Server {
     .expect("build server");
 
     tokio::spawn(async move {
-        let _ = ftp.listen(format!("127.0.0.1:{port}")).await;
+        if let Err(e) = ftp.listen(format!("127.0.0.1:{port}")).await {
+            eprintln!("the test FTP server on port {port} ended: {e}");
+        }
     });
 
     let backend = mydrives_backend_ftp::backend(
@@ -459,9 +463,13 @@ async fn server_behind_a_line() -> (Server, Arc<std::sync::atomic::AtomicUsize>,
 async fn connections_that_died_silently_are_replaced() {
     let (s, made, silent) = server_behind_a_line().await;
     let root = RPath::root();
-    // Several at once, so that several connections lie in the pool.
-    let (a, b, c) = tokio::join!(s.backend.readdir(&root), s.backend.readdir(&root), s.backend.readdir(&root));
-    a.and(b).and(c).expect("list");
+    // Several at once, so that several connections lie in the pool. Not with
+    // listings: the test server binds their data ports with SO_REUSEADDR, and
+    // on Windows that gives two sessions the same port now and then. One of
+    // them then waits for a connection that the other one got.
+    let (a, b, c) = tokio::join!(s.backend.stat(&root), s.backend.stat(&root), s.backend.stat(&root));
+    a.and(b).and(c).expect("stat");
+    assert!(made.load(Ordering::SeqCst) > 1, "one connection is not several");
     silent.store(made.load(Ordering::SeqCst), Ordering::SeqCst);
 
     let listed = tokio::time::timeout(Duration::from_secs(20), s.backend.readdir(&root)).await;
